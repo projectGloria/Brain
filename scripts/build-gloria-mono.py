@@ -21,9 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SOURCE_TTF = Path(r"C:\Windows\Fonts\CascadiaCode.ttf")
 HEAD_SVG_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "gloria-head.svg"
 OUT_TTF_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "GloriaMono.ttf"
-PREVIEW_PATH = Path(
-    r"C:\Users\Nihil\.gemini\antigravity\brain\078878df-2c07-4f9e-a85f-3ee223338ec5\gloria-mono-preview.png"
-)
+PREVIEW_PATH = REPO_ROOT / "scripts" / ".cache" / "gloria-mono-preview.png"
 
 HEAD_CODEPOINT = 0xE800
 

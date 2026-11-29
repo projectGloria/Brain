@@ -5,7 +5,7 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -182,7 +182,7 @@ fn build_cmd(program: &str, args: &[&str], cwd: &Path) -> Command {
         let is_cmd_shim = program.eq_ignore_ascii_case("npm") || program.eq_ignore_ascii_case("npx");
         if is_cmd_shim {
             let mut c = Command::new("cmd.exe");
-            c.arg("/C").arg(program);
+            c.arg("/D").arg("/C").arg(program);
             c.args(args);
             c
         } else {
@@ -252,7 +252,7 @@ fn run_capture_in_dir(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = kill_tree(child.id());
+                    let _ = clis::kill_tree(child.id());
                     break child.wait().ok();
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -354,13 +354,19 @@ fn run_streaming(
     let timeout = if is_watch { WATCH_TIMEOUT } else { STREAM_TIMEOUT };
     let start = Instant::now();
     let mut timed_out = false;
+    let mut was_cancelled = false;
     let status = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            was_cancelled = true;
+            let _ = clis::kill_tree(child.id());
+            break child.wait().map_err(|e| format!("Failed waiting for '{program}': {e}"));
+        }
         match child.try_wait() {
             Ok(Some(s)) => break Ok(s),
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = kill_tree(child.id());
+                    let _ = clis::kill_tree(child.id());
                     break child.wait().map_err(|e| format!("Failed waiting for '{program}': {e}"));
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -377,6 +383,10 @@ fn run_streaming(
         let _ = t.join();
     }
 
+    if was_cancelled || cancelled.load(Ordering::Relaxed) {
+        return Err("Cancelled.".to_string());
+    }
+
     if timed_out {
         return Err(format!(
             "'{program} {}' timed out after {} minutes.",
@@ -389,28 +399,6 @@ fn run_streaming(
         return Err("Cancelled.".to_string());
     }
     Ok(status.code().unwrap_or(-1))
-}
-
-fn kill_tree(pid: u32) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let pid_s = pid.to_string();
-        clis::run_capture_pub(
-            Path::new("taskkill.exe"),
-            &["/PID", &pid_s, "/T", "/F"],
-            Duration::from_secs(15),
-        )
-        .map(|_| ())
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("kill")
-            .arg("-9")
-            .arg(pid.to_string())
-            .status()
-            .map(|_| ())
-            .map_err(|e| format!("Failed to stop process {pid}: {e}"))
-    }
 }
 
 pub fn cancel(run_id: &str) -> Result<bool, String> {
@@ -426,7 +414,7 @@ pub fn cancel(run_id: &str) -> Result<bool, String> {
         pid
     };
     if let Some(p) = pid {
-        let _ = kill_tree(p);
+        let _ = clis::kill_tree(p);
     }
     Ok(true)
 }
@@ -444,7 +432,7 @@ pub fn cancel_all() {
         })
         .unwrap_or_default();
     for pid in pids {
-        let _ = kill_tree(pid);
+        let _ = clis::kill_tree(pid);
     }
 }
 
@@ -605,7 +593,10 @@ fn top_level_json_version_span(raw: &str) -> Option<(usize, usize)> {
                         let v = skip_ws(k + 1);
                         if v < b.len() && b[v] == b'"' {
                             let vend = skip_str(v);
-                            return Some((v + 1, vend.saturating_sub(1).max(v + 1)));
+                            if vend > v + 1 && b.get(vend - 1) == Some(&b'"') {
+                                return Some((v + 1, vend - 1));
+                            }
+                            return None;
                         }
                     }
                 }
@@ -848,13 +839,7 @@ pub fn preflight(repo_path: &Path) -> Result<ReleasePreflight, String> {
 
     let dev_self_release = if cfg!(debug_assertions) {
         let target_dir = repo_path.join("src-tauri").join("target");
-        let norm = |p: &Path| {
-            std::fs::canonicalize(p)
-                .unwrap_or_else(|_| p.to_path_buf())
-                .to_string_lossy()
-                .trim_start_matches(r"\\?\")
-                .to_ascii_lowercase()
-        };
+        let norm = |p: &Path| crate::brain_core::normalize_path(p).to_ascii_lowercase();
         std::env::current_exe()
             .ok()
             .is_some_and(|exe| norm(&exe).starts_with(&norm(&target_dir)))
@@ -1307,29 +1292,34 @@ pub fn load_release_template(repo_root: &Path) -> Result<String, String> {
     {
         return read_utf8(&local);
     }
-    static REMOTE: OnceLock<Result<String, String>> = OnceLock::new();
-    REMOTE
-        .get_or_init(|| {
-            match run_capture_in_dir(
-                repo_root,
-                "gh",
-                &[
-                    "api",
-                    "-H",
-                    "Accept: application/vnd.github.raw",
-                    "repos/projectGloria/GloriaSetup/contents/templates/release.yml",
-                ],
-                SHORT_TIMEOUT,
-            ) {
-                Ok((Some(0), out, _, false)) if out.contains("jobs:") => Ok(out),
-                Ok((_, _, err, _)) => Err(format!(
-                    "Could not read the GloriaSetup release template (no ..\\GloriaSetup checkout; gh api failed: {}).",
-                    err.trim()
-                )),
-                Err(e) => Err(format!("Could not read the GloriaSetup release template: {e}")),
-            }
-        })
-        .clone()
+    static REMOTE: Mutex<Option<String>> = Mutex::new(None);
+    if let Ok(guard) = REMOTE.lock() {
+        if let Some(cached) = guard.as_ref() {
+            return Ok(cached.clone());
+        }
+    }
+    let fetched = match run_capture_in_dir(
+        repo_root,
+        "gh",
+        &[
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw",
+            "repos/projectGloria/GloriaSetup/contents/templates/release.yml",
+        ],
+        SHORT_TIMEOUT,
+    ) {
+        Ok((Some(0), out, _, false)) if out.contains("jobs:") => Ok(out),
+        Ok((_, _, err, _)) => Err(format!(
+            "Could not read the GloriaSetup release template (no ..\\GloriaSetup checkout; gh api failed: {}).",
+            err.trim()
+        )),
+        Err(e) => Err(format!("Could not read the GloriaSetup release template: {e}")),
+    }?;
+    if let Ok(mut guard) = REMOTE.lock() {
+        *guard = Some(fetched.clone());
+    }
+    Ok(fetched)
 }
 
 /// Steps of a custom workflow that build the app (checkout, artifact, release and
@@ -1415,7 +1405,22 @@ pub fn bootstrap_gloria_setup(
 }
 
 /// `bootstrap_gloria_setup` with an explicit release.yml template (used by tests).
-pub fn bootstrap_gloria_setup_with(
+pub fn toml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn bootstrap_gloria_setup_with(
     repo_root: &Path,
     version_override: Option<&str>,
     template_override: Option<&str>,
@@ -1440,25 +1445,25 @@ pub fn bootstrap_gloria_setup_with(
             .filter(|v| !v.is_empty())
             .or_else(|| detect_version_files(repo_root, false).into_iter().next().map(|(_, v)| v))
             .unwrap_or_else(|| "0.1.0".to_string());
-        let desc = detect_description(repo_root, &repo_name).replace('"', "\\\"");
+        let desc = toml_escape(&detect_description(repo_root, &repo_name));
         let ico = find_best_ico(repo_root).ok_or_else(|| {
             "No .ico icon found in repository. Add an .ico file (e.g. Gloria.ico or src-tauri/icons/icon.ico) so GloriaSetup can pack the installer.".to_string()
         })?;
         let mut lines = vec![
-            format!("id = \"{repo_name}\""),
-            format!("name = \"{repo_name}\""),
-            format!("version = \"{version}\""),
-            format!("main_exe = \"{main_exe}\""),
-            format!("icon = \"{ico}\""),
+            format!("id = \"{}\"", toml_escape(&repo_name)),
+            format!("name = \"{}\"", toml_escape(&repo_name)),
+            format!("version = \"{}\"", toml_escape(&version)),
+            format!("main_exe = \"{}\"", toml_escape(&main_exe)),
+            format!("icon = \"{}\"", toml_escape(&ico)),
         ];
         lines.push("accent = \"#FF6B00\"".to_string());
         lines.push(format!("description = \"{desc}\""));
         if stack == AppStack::Tauri {
             lines.push("needs_webview2 = true".to_string());
         }
-        let mut data_folders = vec![format!("'%APPDATA%\\{repo_name}'")];
+        let mut data_folders = vec![format!("'%APPDATA%\\{}'", repo_name.replace('\'', "''"))];
         if let Some(ident) = detect_tauri_identifier(repo_root) {
-            data_folders.push(format!("'%LOCALAPPDATA%\\{ident}'"));
+            data_folders.push(format!("'%LOCALAPPDATA%\\{}'", ident.replace('\'', "''")));
         }
         lines.push(format!("data_folders = [{}]", data_folders.join(", ")));
         let content = format!("{}\n", lines.join("\n"));
@@ -1727,7 +1732,34 @@ pub fn bump_version_files(
     Ok(updated)
 }
 
-fn find_workflow_run(repo: &Path, head_sha: &str) -> Option<(u64, Option<String>)> {
+fn existing_workflow_run_ids(repo: &Path, head_sha: &str) -> Vec<u64> {
+    let Ok((Some(0), out, _, false)) = run_capture_in_dir(
+        repo,
+        "gh",
+        &[
+            "run",
+            "list",
+            "--workflow",
+            "release.yml",
+            "--limit",
+            "5",
+            "--json",
+            "databaseId,headSha",
+        ],
+        SHORT_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&out) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter(|item| item.get("headSha").and_then(|s| s.as_str()) == Some(head_sha))
+        .filter_map(|item| item.get("databaseId").and_then(|v| v.as_u64()))
+        .collect()
+}
+
+fn find_workflow_run(repo: &Path, head_sha: &str, ignore_ids: &[u64]) -> Option<(u64, Option<String>)> {
     let (code, out, _, timed_out) = run_capture_in_dir(
         repo,
         "gh",
@@ -1751,6 +1783,9 @@ fn find_workflow_run(repo: &Path, head_sha: &str) -> Option<(u64, Option<String>
     for item in arr {
         if item.get("headSha").and_then(|s| s.as_str()) == Some(head_sha) {
             let id = item.get("databaseId").and_then(|v| v.as_u64())?;
+            if ignore_ids.contains(&id) {
+                continue;
+            }
             let url = item.get("url").and_then(|v| v.as_str()).map(str::to_string);
             return Some((id, url));
         }
@@ -1907,6 +1942,15 @@ pub fn start(app: AppHandle, req: ReleaseRequest) -> Result<ReleaseStarted, Stri
 
     let current_pid = Arc::new(Mutex::new(None));
     let cancelled = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = running().lock() {
+        map.insert(
+            run_id.clone(),
+            ReleaseHandle {
+                current_pid: current_pid.clone(),
+                cancelled: cancelled.clone(),
+            },
+        );
+    }
     let sink: Sink = Arc::new(TauriSink(app));
     std::thread::spawn(move || {
         let _ = run_blocking(sink, req, cancelled, current_pid);
@@ -2225,6 +2269,7 @@ pub fn run_blocking(
         if head_sha.is_empty() {
             return Err("Could not read git rev-parse HEAD.".to_string());
         }
+        let prior_run_ids = existing_workflow_run_ids(&repo, &head_sha);
 
         let wf_code = run_streaming(
             &app,
@@ -2247,7 +2292,7 @@ pub fn run_blocking(
                 return Err("Cancelled.".to_string());
             }
             std::thread::sleep(Duration::from_secs(3));
-            if let Some((id, url)) = find_workflow_run(&repo, &head_sha) {
+            if let Some((id, url)) = find_workflow_run(&repo, &head_sha, &prior_run_ids) {
                 found_run_id = Some(id);
                 run_url = url;
                 break;
@@ -2361,9 +2406,6 @@ pub fn run_blocking(
     app.done(&outcome);
     outcome
 }
-
-#[allow(dead_code)]
-fn _keep_btreemap_import_used(_: BTreeMap<String, String>) {}
 
 #[cfg(test)]
 mod tests {

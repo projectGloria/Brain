@@ -27,13 +27,26 @@ export function CyberspaceBg() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const prefersReducedMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)"
-    ).matches;
+    const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let prefersReducedMotion = motionQuery.matches;
 
     let width = window.innerWidth;
     let height = window.innerHeight;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let cachedHorizonGrad: CanvasGradient | null = null;
+
+    // Pre-bake radial node halo once to avoid 42 createRadialGradient allocations per frame.
+    const haloSprite = document.createElement("canvas");
+    haloSprite.width = 64;
+    haloSprite.height = 64;
+    const haloCtx = haloSprite.getContext("2d");
+    if (haloCtx) {
+      const g = haloCtx.createRadialGradient(32, 32, 0, 32, 32, 32);
+      g.addColorStop(0, "rgba(255, 255, 255, 1)");
+      g.addColorStop(1, "rgba(255, 255, 255, 0)");
+      haloCtx.fillStyle = g;
+      haloCtx.fillRect(0, 0, 64, 64);
+    }
 
     const mouse = { x: width * 0.5, y: height * 0.42, active: false };
 
@@ -46,6 +59,15 @@ export function CyberspaceBg() {
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const gridTop = height * 0.54;
+      const g = ctx.createLinearGradient(0, gridTop, width, gridTop);
+      g.addColorStop(0, "rgba(255, 255, 255, 0)");
+      g.addColorStop(0.25, "rgba(255, 255, 255, 0.2)");
+      g.addColorStop(0.5, "rgba(255, 255, 255, 0.42)");
+      g.addColorStop(0.75, "rgba(255, 255, 255, 0.2)");
+      g.addColorStop(1, "rgba(255, 255, 255, 0)");
+      cachedHorizonGrad = g;
     };
 
     const handleMouseMove = (e: MouseEvent) => {
@@ -113,13 +135,7 @@ export function CyberspaceBg() {
       const gridH = gridBottom - gridTop;
 
       // Horizon energy line
-      const hLineGrad = ctx.createLinearGradient(0, gridTop, width, gridTop);
-      hLineGrad.addColorStop(0, "rgba(255, 255, 255, 0)");
-      hLineGrad.addColorStop(0.25, "rgba(255, 255, 255, 0.2)");
-      hLineGrad.addColorStop(0.5, "rgba(255, 255, 255, 0.42)");
-      hLineGrad.addColorStop(0.75, "rgba(255, 255, 255, 0.2)");
-      hLineGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
-      ctx.strokeStyle = hLineGrad;
+      ctx.strokeStyle = cachedHorizonGrad ?? "rgba(255, 255, 255, 0.28)";
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(0, gridTop);
@@ -271,25 +287,16 @@ export function CyberspaceBg() {
         const n = nodes[i];
         const pulse = 0.65 + 0.35 * Math.sin(n.phase);
         const haloRadius = n.radius * 4.2;
-        const grad = ctx.createRadialGradient(
-          n.x,
-          n.y,
-          0,
-          n.x,
-          n.y,
-          haloRadius
+        ctx.save();
+        ctx.globalAlpha = (n.bright ? 0.58 : 0.42) * pulse;
+        ctx.drawImage(
+          haloSprite,
+          n.x - haloRadius,
+          n.y - haloRadius,
+          haloRadius * 2,
+          haloRadius * 2
         );
-        grad.addColorStop(
-          0,
-          n.bright
-            ? `rgba(255, 255, 255, ${0.58 * pulse})`
-            : `rgba(220, 220, 228, ${0.42 * pulse})`
-        );
-        grad.addColorStop(1, "rgba(255, 255, 255, 0)");
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(n.x, n.y, haloRadius, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.restore();
 
         ctx.fillStyle = n.bright
           ? "rgba(255, 255, 255, 0.95)"
@@ -299,19 +306,50 @@ export function CyberspaceBg() {
         ctx.fill();
       }
 
-      if (!prefersReducedMotion) {
+      if (!prefersReducedMotion && !document.hidden) {
+        rafId = window.requestAnimationFrame(drawFrame);
+      } else {
+        rafId = 0;
+      }
+    };
+
+    const startOrDraw = () => {
+      if (prefersReducedMotion) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        drawFrame(performance.now());
+      } else if (!document.hidden && !rafId) {
+        lastTime = performance.now();
         rafId = window.requestAnimationFrame(drawFrame);
       }
     };
 
-    if (prefersReducedMotion) {
-      drawFrame(performance.now());
-    } else {
-      rafId = window.requestAnimationFrame(drawFrame);
-    }
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        startOrDraw();
+      }
+    };
+
+    const handleMotionChange = (e: MediaQueryListEvent) => {
+      prefersReducedMotion = e.matches;
+      startOrDraw();
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    motionQuery.addEventListener("change", handleMotionChange);
+    startOrDraw();
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      motionQuery.removeEventListener("change", handleMotionChange);
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mouseleave", handleMouseLeave);

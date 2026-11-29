@@ -7,9 +7,11 @@ set "EXIT_CODE=%ERRORLEVEL%"
 if "%EXIT_CODE%" NEQ "0" (
     echo.
     echo [gloriaTools] Command failed with exit code %EXIT_CODE%.
-    echo %CMDCMDLINE% | findstr /I /C:"/c" >nul && (
+    setlocal enabledelayedexpansion
+    echo !CMDCMDLINE!| findstr /I /C:"%~nx0" >nul && (
         if /I "%CI%" NEQ "true" pause
     )
+    endlocal
 )
 exit /b %EXIT_CODE%
 # --- POWERSHELL_START ---

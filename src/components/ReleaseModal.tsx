@@ -12,8 +12,9 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import type { ReleaseRuns } from "../hooks/useReleaseRuns";
-import type { ReleasePreflight, ReleaseStepStatus } from "../types";
+import type { ReleasePreflight, ReleaseStepStatus, ToastItem } from "../types";
 
 interface ReleaseModalProps {
   repoPath: string;
@@ -21,6 +22,7 @@ interface ReleaseModalProps {
   runs: ReleaseRuns;
   onClose: () => void;
   onReleaseSucceeded?: (repoPath: string) => void;
+  onToast?: (tone: ToastItem["tone"], title: string, detail?: string) => void;
 }
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
@@ -42,6 +44,7 @@ export function ReleaseModal({
   runs,
   onClose,
   onReleaseSucceeded,
+  onToast,
 }: ReleaseModalProps) {
   const job = runs.jobsByRepo[repoPath] ?? null;
 
@@ -55,10 +58,22 @@ export function ReleaseModal({
   const [bootstrapping, setBootstrapping] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
+  const modalRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const notifiedSuccessRef = useRef<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useModalFocusTrap(modalRef, onClose);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (job) return;
@@ -189,13 +204,18 @@ export function ReleaseModal({
       .writeText(text)
       .then(() => {
         setCopiedError(true);
-        window.setTimeout(() => setCopiedError(false), 1800);
+        if (copiedTimerRef.current !== null) {
+          window.clearTimeout(copiedTimerRef.current);
+        }
+        copiedTimerRef.current = window.setTimeout(() => setCopiedError(false), 1800);
       })
       .catch(() => {});
   };
 
   const openExternal = (url: string) => {
-    api.openUrl(url).catch(() => {});
+    api.openUrl(url).catch((err) => {
+      onToast?.("error", "Could not open URL", String(err));
+    });
   };
 
   const mismatchedFiles = preflight?.version_files.filter((f) => !f.matches_primary) ?? [];
@@ -203,10 +223,12 @@ export function ReleaseModal({
   return (
     <div className="release-modal-backdrop" onClick={onClose} role="presentation">
       <div
+        ref={modalRef}
         className="release-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="release-modal-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="release-modal-head">

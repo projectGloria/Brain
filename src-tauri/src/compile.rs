@@ -9,6 +9,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::brain_core::detect_stubs;
 
@@ -258,12 +259,16 @@ fn bullets(body: &str) -> Vec<String> {
     out
 }
 
-fn tag_re() -> Regex {
-    Regex::new(r"^- \[([A-Za-z0-9_, -]+)\][ \t]+").expect("valid tag regex")
+fn tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^- \[([A-Za-z0-9_, -]+)\][ \t]+").expect("valid tag regex"))
 }
 
 pub fn topic_of(bullet: &str) -> Option<String> {
-    let re = Regex::new(r"^- (?:\[[^\]]+\][ \t]+)?\*\*([^*\n]+?):?\*\*").expect("valid topic regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^- (?:\[[^\]]+\][ \t]+)?\*\*([^*\n]+?):?\*\*").expect("valid topic regex")
+    });
     re.captures(bullet)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().trim_end_matches(':').trim().to_ascii_lowercase())
@@ -284,8 +289,8 @@ fn section_bounds(lines: &[&str], pred: impl Fn(&str) -> bool) -> Option<(usize,
 }
 
 pub fn is_marker_line(line: &str) -> bool {
-    Regex::new(r"^\s*<!--\s*brain-sync:")
-        .expect("valid marker regex")
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*<!--\s*brain-sync:").expect("valid marker regex"))
         .is_match(line)
 }
 
@@ -313,7 +318,8 @@ fn pointer_title(rule: &RuleFile) -> String {
             .join(" ")
     });
     // "Building & Packaging (GloriaSetup)" -> "Building & Packaging"
-    let re = Regex::new(r"\s*\([^)]*\)\s*$").expect("valid paren regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\s*\([^)]*\)\s*$").expect("valid paren regex"));
     re.replace(&raw, "").trim().to_string()
 }
 

@@ -168,7 +168,7 @@ export function useReleaseRuns(onToast: Toast) {
           toastRef.current(
             "error",
             `Release failed for ${name} v${payload.new_version}`,
-            payload.error ?? "Check the release log in DNA."
+            payload.error ?? "Check the release log in Evolve."
           );
         }
       })
@@ -176,6 +176,10 @@ export function useReleaseRuns(onToast: Toast) {
 
     return () => {
       disposed = true;
+      if (flushTimer.current !== null) {
+        window.clearTimeout(flushTimer.current);
+        flushTimer.current = null;
+      }
       unlisten.forEach((u) => u());
     };
   }, [flush, queueLine]);

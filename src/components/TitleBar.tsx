@@ -165,7 +165,7 @@ export function TitleBar({
             aria-label={isMaximized ? "Restore" : "Maximize"}
             onClick={handleToggleMax}
           >
-            <Square size={12} />
+            {isMaximized ? <Copy size={11} /> : <Square size={12} />}
           </button>
           <button
             type="button"

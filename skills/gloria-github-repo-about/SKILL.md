@@ -48,6 +48,11 @@ End with: `Reply "apply" to push these changes, or tell me what to adjust.`
 
 ### 4. Apply & Verify
 Only after the user replies `apply` (or confirms after edits):
-1. Run `gh repo edit` directly in the current directory:
+1. Run `gh repo edit` directly in the current directory (include `--remove-topic` only if removing stale tags):
    ```bash
    gh repo edit --description "<approved description>" --add-topic "tag-1,tag-2,tag-3"
+   ```
+2. Verify the live metadata:
+   ```bash
+   gh repo view --json description,repositoryTopics
+   ```

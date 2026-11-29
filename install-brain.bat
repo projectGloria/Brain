@@ -4,8 +4,10 @@ rem Thin launcher: every command is implemented by Brain.exe (src-tauri/src/cli.
 rem so the fingerprint, sync and skills logic exists only once.
 rem The PowerShell payload below is written to a temp .ps1 and run with -File.
 set "BRAIN_SCRIPT_DIR=%~dp0"
+set "BRAIN_SELF=%~f0"
 set "BRAIN_PS1=%TEMP%\brain-launcher-%RANDOM%%RANDOM%.ps1"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$l=[IO.File]::ReadAllLines('%~f0');$i=[Array]::IndexOf($l,'# --- POWERSHELL_START ---');[IO.File]::WriteAllLines($env:BRAIN_PS1,$l[($i+1)..($l.Length-1)])"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$l=[IO.File]::ReadAllLines($env:BRAIN_SELF);$i=[Array]::IndexOf($l,'# --- POWERSHELL_START ---');[IO.File]::WriteAllLines($env:BRAIN_PS1,$l[($i+1)..($l.Length-1)])"
+if errorlevel 1 exit /b 1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%BRAIN_PS1%" %*
 set "BRAIN_RC=%ERRORLEVEL%"
 del "%BRAIN_PS1%" >nul 2>&1
@@ -17,7 +19,10 @@ $ScriptDir = $env:BRAIN_SCRIPT_DIR.TrimEnd('\', '/')
 # Old command names map onto the Brain.exe CLI.
 $argv = @($args)
 if ($argv.Count -eq 0) { $argv = @('install') }
-elseif ($argv[0] -eq 'check-all') { $argv = @('check', '--all') + $argv[1..($argv.Count)] | Where-Object { $_ -ne $null } }
+elseif ($argv[0] -eq 'check-all') {
+    $rest = if ($argv.Count -gt 1) { $argv[1..($argv.Count - 1)] } else { @() }
+    $argv = @('check', '--all') + $rest
+}
 
 $candidates = @(
     $env:BRAIN_EXE,

@@ -8,12 +8,16 @@ export function useAppVersion(): string {
   const [version, setVersion] = useState<string>(cached ?? "");
   useEffect(() => {
     if (cached) return;
+    let active = true;
     getVersion()
       .then((v) => {
         cached = v;
-        setVersion(v);
+        if (active) setVersion(v);
       })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
   return version;
 }

@@ -16,9 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SVG_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "gloria-head.svg"
 TTF_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "GloriaGlyph.ttf"
-PREVIEW_PATH = Path(
-    r"C:\Users\Nihil\.gemini\antigravity\brain\078878df-2c07-4f9e-a85f-3ee223338ec5\scratch\gloria-font-preview.png"
-)
+PREVIEW_PATH = REPO_ROOT / "scripts" / ".cache" / "gloria-font-preview.png"
 
 UPM = 1000
 ASCENT = 850

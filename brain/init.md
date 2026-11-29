@@ -4,9 +4,9 @@
 
 Create or refresh `AGENTS.md` for the current repo. User arguments: `check`, `learn <rule>`, or a short project description.
 
+## Non-Negotiable Rules
 `brain` below means `"%USERPROFILE%\.brain\brain.cmd"` (installed by Brain).
 
-## Non-Negotiable Rules
 1. **Brain owns three things; never hand-write them:** `## Personal Rules (Brain)`, `## Playbooks (Read Before Task)`, and the final `<!-- brain-sync: ... -->` line. `brain sync` compiles them from `~/.brain/*.md` (traits, `apply_when`, stubs, topic overrides), mirrors `.brain/`, writes `CLAUDE.md` = `@AGENTS.md`, and hides `.brain/` via `.git/info/exclude`.
 2. **You own the rest:** the one-line description, `## Commands`, `## Architecture`, `## Repo Guardrails & Gotchas`, `## Done Criteria`. Preserve valid human guardrails; a guardrail with the same `**Topic:**` as a Brain rule overrides it.
 3. **Budget:** target about 60 lines, hard cap 120 (Brain's sections included).

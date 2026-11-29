@@ -663,18 +663,34 @@ struct BatchRow {
 }
 
 /// The released commit of `v<version>` on origin (peeled for annotated tags).
-fn remote_tag_commit(repo: &Path, version: &str) -> Option<String> {
+fn remote_tag_commit(repo: &Path, version: &str) -> Result<Option<String>, String> {
     let tag = format!("refs/tags/v{version}");
-    let out = git_out(repo, &["ls-remote", "--tags", "origin", &tag, &format!("{tag}^{{}}")])?;
+    let (exit_code, stdout, stderr, timed_out) = crate::clis::run_capture_in_dir_pub(
+        Path::new("git"),
+        &["ls-remote", "--tags", "origin", &tag, &format!("{tag}^{{}}")],
+        Some(repo),
+        Duration::from_secs(20),
+    )?;
+    if timed_out {
+        return Err("git ls-remote timed out".to_string());
+    }
+    if exit_code != Some(0) {
+        let detail = if stderr.trim().is_empty() {
+            format!("exit {}", exit_code.unwrap_or(-1))
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(format!("git ls-remote failed: {detail}"));
+    }
     let mut sha = None;
-    for line in out.lines() {
+    for line in stdout.lines() {
         let mut parts = line.split_whitespace();
         let (Some(s), Some(r)) = (parts.next(), parts.next()) else { continue };
         if r.ends_with("^{}") || sha.is_none() {
             sha = Some(s.to_string());
         }
     }
-    sha
+    Ok(sha)
 }
 
 fn cmd_release_all(args: &Args) -> Result<i32, String> {
@@ -695,7 +711,16 @@ fn cmd_release_all(args: &Args) -> Result<i32, String> {
         if !eligible {
             continue;
         }
-        let Ok(pre) = release::preflight(&repo) else { continue };
+        let pre = match release::preflight(&repo) {
+            Ok(p) => p,
+            Err(e) => {
+                row.action = "skip".into();
+                row.result = "preflight failed".into();
+                row.error = Some(e);
+                rows.push(row);
+                continue;
+            }
+        };
         if pre.is_gloria_setup {
             row.action = "skip".into();
             row.result = "GloriaSetup releases itself".into();
@@ -724,14 +749,21 @@ fn cmd_release_all(args: &Args) -> Result<i32, String> {
         }
         let head = git_out(&repo, &["rev-parse", "HEAD"]).unwrap_or_default();
         let (version, retry) = match remote_tag_commit(&repo, &current) {
-            Some(sha) if sha == head => {
+            Ok(Some(sha)) if sha == head => {
                 row.action = "skip".into();
                 row.result = format!("v{current} is HEAD");
                 rows.push(row);
                 continue;
             }
-            Some(_) => (bump(&current, "patch")?, false),
-            None => (current.clone(), true),
+            Ok(Some(_)) => (bump(&current, "patch")?, false),
+            Ok(None) => (current.clone(), true),
+            Err(e) => {
+                row.action = "skip".into();
+                row.result = "remote check failed".into();
+                row.error = Some(e);
+                rows.push(row);
+                continue;
+            }
         };
         row.version = Some(version.clone());
         row.action = if retry { format!("release v{version} (untagged)") } else { format!("release {current} -> {version}") };
@@ -770,13 +802,19 @@ fn cmd_release_all(args: &Args) -> Result<i32, String> {
     while !pending.is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(20));
         pending.retain(|(idx, repo, id)| {
-            let out = std::process::Command::new("gh")
-                .args(["run", "view", &id.to_string(), "--json", "status,conclusion"])
-                .current_dir(repo)
-                .stdin(std::process::Stdio::null())
-                .output();
-            let Ok(out) = out else { return true };
-            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            let id_s = id.to_string();
+            let Ok((code, stdout, _, timed_out)) = crate::clis::run_capture_in_dir_pub(
+                Path::new("gh"),
+                &["run", "view", &id_s, "--json", "status,conclusion"],
+                Some(repo),
+                Duration::from_secs(20),
+            ) else {
+                return true;
+            };
+            if timed_out || code != Some(0) {
+                return true;
+            }
+            let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
             if v.get("status").and_then(|s| s.as_str()) != Some("completed") {
                 return true;
             }
@@ -804,4 +842,42 @@ fn cmd_release_all(args: &Args) -> Result<i32, String> {
         }
     }
     Ok(if failed > 0 { 2 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_parse_flags_and_positionals() {
+        let parsed = Args::parse(&[
+            "--json".to_string(),
+            "--note".to_string(),
+            "hotfix".to_string(),
+            "0.5.4".to_string(),
+            "--watch".to_string(),
+        ]);
+        assert!(parsed.has("--json"));
+        assert!(parsed.has("--watch"));
+        assert_eq!(parsed.value("--note"), Some("hotfix"));
+        assert_eq!(parsed.positional.first().map(String::as_str), Some("0.5.4"));
+    }
+
+    #[test]
+    fn args_parse_handles_flag_without_value_as_boolean() {
+        let parsed = Args::parse(&["--watch".to_string(), "--unknown".to_string()]);
+        assert!(parsed.has("--watch"));
+        assert!(parsed.has("--unknown"));
+        assert!(parsed.positional.is_empty());
+    }
+
+    #[test]
+    fn bump_increments_patch_and_rejects_invalid() {
+        assert_eq!(bump("0.5.3", "patch").unwrap(), "0.5.4");
+        assert_eq!(bump("0.5.3", "minor").unwrap(), "0.6.0");
+        assert_eq!(bump("0.5.3", "major").unwrap(), "1.0.0");
+        assert_eq!(bump("1.2.9-beta.1", "patch").unwrap(), "1.2.9-beta.2");
+        assert!(bump("1.2", "patch").is_err());
+        assert!(bump("abc", "patch").is_err());
+    }
 }

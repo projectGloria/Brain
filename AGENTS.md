@@ -51,4 +51,4 @@ Personal AI coding-agent rule compiler and release/sync CLI for projectGloria re
 - After editing `brain/` or `skills/`: `brain install`, then `brain check .` reports UP TO DATE within 120 lines.
 - All version manifests agree.
 
-<!-- brain-sync: 5c5ab84327c4 repo: ad83871fa3b2 -->
+<!-- brain-sync: 5c5ab84327c4 repo: ab0bea79247b -->

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -11,6 +11,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
+import type { ToastItem } from "../types";
 
 export interface BackgroundQuery {
   id: string;
@@ -31,6 +33,7 @@ export interface BackgroundQuery {
 interface QueriesModalProps {
   queries: BackgroundQuery[];
   onClose: () => void;
+  onToast?: (tone: ToastItem["tone"], title: string, detail?: string) => void;
 }
 
 function formatElapsed(startedAt: number, now: number): string {
@@ -46,29 +49,26 @@ function KindIcon({ kind }: { kind: BackgroundQuery["kind"] }) {
   return <Hammer size={14} className="spin" />;
 }
 
-export function QueriesModal({ queries, onClose }: QueriesModalProps) {
+export function QueriesModal({ queries, onClose, onToast }: QueriesModalProps) {
   const [now, setNow] = useState(Date.now());
+  const modalRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  useModalFocusTrap(modalRef, onClose);
 
   return (
     <div className="release-modal-backdrop" onClick={onClose} role="presentation">
       <div
+        ref={modalRef}
         className="release-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="queries-modal-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="release-modal-head">
@@ -117,9 +117,12 @@ export function QueriesModal({ queries, onClose }: QueriesModalProps) {
                           type="button"
                           className="btn btn-sm"
                           onClick={() => {
-                            api.openUrl(q.runUrl!).catch(() => {});
+                            api.openUrl(q.runUrl!).catch((err) => {
+                              onToast?.("error", "Could not open run URL", String(err));
+                            });
                           }}
                           title="Open GitHub Actions run"
+                          aria-label="Open GitHub Actions run"
                         >
                           <ExternalLink size={12} />
                         </button>

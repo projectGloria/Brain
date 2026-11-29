@@ -63,10 +63,33 @@ const DEFAULT_COMPOSER: Composer = {
   permission: "edits",
 };
 
+function isRecord(v: unknown): v is Record<string, string> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
 function loadComposer(): Composer {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) return { ...DEFAULT_COMPOSER, ...JSON.parse(raw) };
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        return {
+          ...DEFAULT_COMPOSER,
+          ...(typeof obj.cliId === "string" ? { cliId: obj.cliId } : {}),
+          ...(typeof obj.repoPath === "string" ? { repoPath: obj.repoPath } : {}),
+          ...(obj.mode === "skill" || obj.mode === "custom" ? { mode: obj.mode } : {}),
+          ...(typeof obj.skill === "string" ? { skill: obj.skill } : {}),
+          ...(typeof obj.extra === "string" ? { extra: obj.extra } : {}),
+          ...(typeof obj.custom === "string" ? { custom: obj.custom } : {}),
+          model: isRecord(obj.model) ? obj.model : {},
+          effort: isRecord(obj.effort) ? obj.effort : {},
+          ...(obj.permission === "plan" || obj.permission === "edits" || obj.permission === "full"
+            ? { permission: obj.permission }
+            : {}),
+        };
+      }
+    }
   } catch {
     // Corrupt storage just falls back to defaults.
   }

@@ -2,9 +2,8 @@ import { useMemo, useState } from "react";
 import { ExternalLink, FolderOpen, RefreshCw, Rocket, Search } from "lucide-react";
 import { api } from "../api";
 import { HoverTip } from "../components/HoverTip";
-import { ReleaseModal } from "../components/ReleaseModal";
 import type { ReleaseRuns } from "../hooks/useReleaseRuns";
-import type { DnaProjectSummary, ReleaseJob } from "../types";
+import type { DnaProjectSummary, ReleaseJob, ToastItem } from "../types";
 
 interface EvolveViewProps {
   projects: DnaProjectSummary[];
@@ -12,6 +11,8 @@ interface EvolveViewProps {
   releaseRuns: ReleaseRuns;
   onRescan: () => void;
   onOpenFolder: (path: string) => void;
+  onOpenRelease: (repoPath: string) => void;
+  onToast: (tone: ToastItem["tone"], title: string, detail?: string) => void;
 }
 
 type Filter = "all" | "ready" | "active";
@@ -36,10 +37,11 @@ export function EvolveView({
   releaseRuns,
   onRescan,
   onOpenFolder,
+  onOpenRelease,
+  onToast,
 }: EvolveViewProps) {
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
-  const [releaseRepoPath, setReleaseRepoPath] = useState<string | null>(null);
 
   const counts = useMemo(() => {
     let ready = 0;
@@ -67,12 +69,6 @@ export function EvolveView({
       return true;
     });
   }, [projects, filter, query, releaseRuns.jobsByRepo]);
-
-  const releaseTargetName = releaseRepoPath
-    ? projects.find((p) => p.repo_path === releaseRepoPath)?.repo ??
-      releaseRepoPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ??
-      releaseRepoPath
-    : "";
 
   return (
     <div className="view-scroll">
@@ -140,7 +136,15 @@ export function EvolveView({
               <div
                 key={p.repo_path}
                 className={`dna-project-row evolve-row ${job ? "has-job" : ""}`}
-                onClick={() => setReleaseRepoPath(p.repo_path)}
+                role="button"
+                tabIndex={0}
+                onClick={() => onOpenRelease(p.repo_path)}
+                onKeyDown={(e) => {
+                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                    e.preventDefault();
+                    onOpenRelease(p.repo_path);
+                  }
+                }}
               >
                 <div style={{ minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -193,7 +197,9 @@ export function EvolveView({
                       type="button"
                       className="btn btn-sm"
                       onClick={() => {
-                        api.openUrl(job.release_url!).catch(() => {});
+                        api.openUrl(job.release_url!).catch((err) => {
+                          onToast("error", "Could not open release URL", String(err));
+                        });
                       }}
                       title="Open GitHub Release"
                     >
@@ -204,7 +210,7 @@ export function EvolveView({
                   <button
                     type="button"
                     className={`btn btn-sm ${isRunning || p.has_gloria_toml ? "btn-primary" : ""}`}
-                    onClick={() => setReleaseRepoPath(p.repo_path)}
+                    onClick={() => onOpenRelease(p.repo_path)}
                   >
                     <Rocket size={12} className={isRunning ? "spin" : ""} />
                     <span>
@@ -228,15 +234,6 @@ export function EvolveView({
             );
           })}
         </div>
-      )}
-
-      {releaseRepoPath && (
-        <ReleaseModal
-          repoPath={releaseRepoPath}
-          repoName={releaseTargetName}
-          runs={releaseRuns}
-          onClose={() => setReleaseRepoPath(null)}
-        />
       )}
     </div>
   );

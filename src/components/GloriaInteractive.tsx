@@ -30,29 +30,54 @@ export function GloriaInteractive({
     const target = { nx: 0, ny: 0 };
     const current = { nx: 0, ny: 0 };
     let rafId = 0;
+    let cachedRect = rigEl.getBoundingClientRect();
+
+    const updateRect = () => {
+      cachedRect = rigEl.getBoundingClientRect();
+    };
+
+    const scheduleTick = () => {
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
 
     const handleMouseMove = (e: MouseEvent) => {
-      const rect = rigEl.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return;
+      if (cachedRect.width === 0 || cachedRect.height === 0) {
+        updateRect();
+      }
+      if (cachedRect.width === 0 || cachedRect.height === 0) return;
 
-      const centerX = rect.left + rect.width * 0.5;
-      const centerY = rect.top + rect.height * 0.42;
+      const centerX = cachedRect.left + cachedRect.width * 0.5;
+      const centerY = cachedRect.top + cachedRect.height * 0.42;
 
       const scaleX = Math.max(window.innerWidth * 0.42, 260);
       const scaleY = Math.max(window.innerHeight * 0.42, 220);
 
       target.nx = clamp((e.clientX - centerX) / scaleX, -1, 1);
       target.ny = clamp((e.clientY - centerY) / scaleY, -1, 1);
+      scheduleTick();
     };
 
     const resetGaze = () => {
       target.nx = 0;
       target.ny = 0;
+      scheduleTick();
     };
 
     const tick = () => {
-      current.nx += (target.nx - current.nx) * 0.12;
-      current.ny += (target.ny - current.ny) * 0.12;
+      rafId = 0;
+      const dx = target.nx - current.nx;
+      const dy = target.ny - current.ny;
+
+      if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) {
+        current.nx = target.nx;
+        current.ny = target.ny;
+      } else {
+        current.nx += dx * 0.12;
+        current.ny += dy * 0.12;
+        rafId = window.requestAnimationFrame(tick);
+      }
 
       const nx = current.nx;
       const ny = current.ny;
@@ -64,17 +89,16 @@ export function GloriaInteractive({
       const rotZ = nx * 2.5;
 
       figureEl.style.transform = `perspective(700px) translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) rotateY(${rotY.toFixed(2)}deg) rotateX(${rotX.toFixed(2)}deg) rotateZ(${rotZ.toFixed(2)}deg)`;
-
-      rafId = window.requestAnimationFrame(tick);
     };
 
+    window.addEventListener("resize", updateRect);
     window.addEventListener("mousemove", handleMouseMove);
     window.addEventListener("mouseleave", resetGaze);
     window.addEventListener("blur", resetGaze);
-    rafId = window.requestAnimationFrame(tick);
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", updateRect);
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mouseleave", resetGaze);
       window.removeEventListener("blur", resetGaze);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -48,14 +48,23 @@ export function SkillManagerView({
     return filtered.find((s) => keyOf(s) === selectedKey) ?? filtered[0] ?? null;
   }, [filtered, selectedKey]);
 
+  const activeKey = activeSkill ? keyOf(activeSkill) : null;
+  const loadedKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (activeSkill) {
-      setSelectedKey(keyOf(activeSkill));
-      setDraft(activeSkill.content);
+    if (activeSkill && activeKey) {
+      const switched = loadedKeyRef.current !== activeKey;
+      const dirty = loadedKeyRef.current === activeKey && !sameText(draft, activeSkill.content);
+      setSelectedKey(activeKey);
+      if (switched || !dirty) {
+        setDraft(activeSkill.content);
+      }
+      loadedKeyRef.current = activeKey;
     } else {
+      loadedKeyRef.current = null;
       setDraft("");
     }
-  }, [activeSkill?.tool, activeSkill?.skill_name, activeSkill?.content]);
+  }, [activeKey, activeSkill?.content]);
 
   const isDirty = activeSkill ? !sameText(draft, activeSkill.content) : false;
   useUnsavedGuard(

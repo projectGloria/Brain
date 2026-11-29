@@ -27,17 +27,37 @@ export function SplashScreen({
   const version = useAppVersion();
   const [exiting, setExiting] = useState(false);
   const completedRef = useRef(false);
+  const exitTimerRef = useRef<number | null>(null);
 
   const triggerExit = useCallback(() => {
     if (completedRef.current) return;
     completedRef.current = true;
     setExiting(true);
-    window.setTimeout(() => {
+    exitTimerRef.current = window.setTimeout(() => {
       onComplete();
     }, 380);
   }, [onComplete]);
 
   useEffect(() => {
+    return () => {
+      if (exitTimerRef.current !== null) {
+        window.clearTimeout(exitTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const prefersReducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)"
+    ).matches;
+    if (prefersReducedMotion) {
+      setProgress(100);
+      const timer = window.setTimeout(() => {
+        triggerExit();
+      }, 280);
+      return () => window.clearTimeout(timer);
+    }
+
     const start = performance.now();
     const duration = 2050;
     let rafId = 0;
@@ -86,6 +106,7 @@ export function SplashScreen({
     <div
       className={`splash-overlay ${exiting ? "exiting" : ""}`}
       role="dialog"
+      aria-modal="true"
       aria-label="Gloria Cyberspace Boot Screen"
     >
       {/* Drag bar at top so splash can still move window */}

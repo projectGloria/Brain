@@ -345,8 +345,10 @@ body,
 }
 
 .fp-pill:focus-visible {
-  outline: 2px solid #ffffff;
-  outline-offset: 1px;
+  outline: none;
+  border-color: #ffffff;
+  background: rgba(255, 255, 255, 0.2);
+  box-shadow: inset 0 0 0 1px #ffffff, 0 0 14px rgba(255, 255, 255, 0.32);
 }
 
 .fp-dot {
@@ -730,6 +732,7 @@ body,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 20px 24px 26px;
 }
 
@@ -854,8 +857,10 @@ body,
 }
 
 .btn-primary:focus-visible {
-  outline: 2px solid #ffffff;
-  outline-offset: 2px;
+  outline: none;
+  background: #e4e4e7;
+  color: #000000;
+  box-shadow: inset 0 0 0 2px #000000, 0 0 20px rgba(255, 255, 255, 0.55);
 }
 
 .btn-cyber-lg {
@@ -1395,6 +1400,7 @@ body,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -1908,16 +1914,6 @@ body,
   animation: gloriaFloat 4.2s ease-in-out infinite;
 }
 
-.gloria-splash-img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  filter:
-    drop-shadow(0 0 22px rgba(255, 255, 255, 0.45))
-    drop-shadow(0 0 42px rgba(255, 255, 255, 0.18));
-  pointer-events: none;
-}
-
 .holo-scan-beam {
   position: absolute;
   left: -8%;
@@ -2122,18 +2118,6 @@ body,
   }
   50% {
     transform: translateY(-10px);
-  }
-}
-
-@keyframes sidebarAuraPulse {
-  0%,
-  100% {
-    transform: scale(0.92);
-    opacity: 0.7;
-  }
-  50% {
-    transform: scale(1.12);
-    opacity: 1;
   }
 }
 
@@ -2949,6 +2933,7 @@ button.toast-card:focus-visible {
 .run-log {
   height: clamp(260px, 46vh, 560px);
   overflow: auto;
+  scrollbar-gutter: stable;
   padding: 10px 12px;
   background: rgba(0, 0, 0, 0.75);
   border: 1px solid var(--border-subtle);
@@ -3049,6 +3034,7 @@ button.toast-card:focus-visible {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -3065,12 +3051,22 @@ button.toast-card:focus-visible {
   border: 1px solid var(--border);
   border-radius: 8px;
   cursor: pointer;
-  transition: border-color var(--transition-fast), background var(--transition-fast);
+  transition: border-color var(--transition-fast), background var(--transition-fast),
+    transform var(--transition-fast);
 }
 
 .dna-project-row:hover {
   border-color: var(--border-strong);
   background: var(--bg-glass-strong);
+}
+
+.dna-project-row:active {
+  transform: scale(0.995);
+}
+
+.dna-project-row:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
 }
 
 .dna-project-row.selected {
@@ -3118,11 +3114,21 @@ button.toast-card:focus-visible {
   border: 1px solid var(--border);
   background: var(--bg-glass);
   cursor: pointer;
-  transition: border-color var(--transition-fast), background var(--transition-fast);
+  transition: border-color var(--transition-fast), background var(--transition-fast),
+    transform var(--transition-fast);
 }
 
 .dna-tool-chip:hover {
   border-color: var(--border-strong);
+}
+
+.dna-tool-chip:active {
+  transform: scale(0.98);
+}
+
+.dna-tool-chip:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
 }
 
 .dna-tool-chip.active {
@@ -3134,11 +3140,26 @@ button.toast-card:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0;
+  padding: 2px;
+  border-radius: 4px;
   border: none;
   background: transparent;
   color: var(--text-primary);
   cursor: pointer;
+  transition: background var(--transition-fast), opacity var(--transition-fast);
+}
+
+.dna-check-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.dna-check-btn:active {
+  opacity: 0.75;
+}
+
+.dna-check-btn:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
 }
 
 .dna-tool-desc {
@@ -3386,10 +3407,50 @@ button.toast-card:focus-visible {
 }
 
 .release-checkbox input[type="checkbox"] {
-  accent-color: #ffffff;
-  width: 14px;
-  height: 14px;
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.04);
+  display: inline-grid;
+  place-content: center;
   cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.release-checkbox input[type="checkbox"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  transform: scale(0);
+  background: #000000;
+  transition: transform var(--transition-fast);
+}
+
+.release-checkbox input[type="checkbox"]:checked {
+  background: #ffffff;
+  border-color: #ffffff;
+}
+
+.release-checkbox input[type="checkbox"]:checked::before {
+  transform: scale(1);
+}
+
+.release-checkbox input[type="checkbox"]:hover:not(:disabled) {
+  border-color: #ffffff;
+}
+
+.release-checkbox input[type="checkbox"]:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.release-checkbox input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .release-diagnosis-card {
@@ -3447,6 +3508,12 @@ button.toast-card:focus-visible {
 
 .query-pill:active {
   transform: scale(0.97);
+}
+
+.query-pill:focus-visible {
+  outline: none;
+  background: rgba(255, 255, 255, 0.28);
+  box-shadow: inset 0 0 0 1px #ffffff, 0 0 16px rgba(255, 255, 255, 0.38);
 }
 
 .query-pill-dot {

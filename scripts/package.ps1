@@ -10,11 +10,11 @@ try {
     $version = $Matches[1]
     Write-Host "Packaging Brain v$version..." -ForegroundColor Cyan
 
-    npm run build
-    if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
+    npx --yes gloria-setup@latest --check --manifest (Join-Path $RepoRoot 'gloria.toml')
+    if ($LASTEXITCODE -ne 0) { throw "gloria-setup --check failed" }
 
-    cargo build --release --manifest-path (Join-Path $RepoRoot 'src-tauri\Cargo.toml')
-    if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed" }
+    npx tauri build --no-bundle
+    if ($LASTEXITCODE -ne 0) { throw "Tauri release build failed" }
 
     $stageDir = Join-Path $RepoRoot 'stage'
     if (Test-Path -LiteralPath $stageDir) {
@@ -34,7 +34,13 @@ try {
     npx --yes gloria-setup@latest --app $stageDir --manifest (Join-Path $RepoRoot 'gloria.toml') --version $version --out $outDir
     if ($LASTEXITCODE -ne 0) { throw "gloria-setup failed" }
 
-    Write-Host "Installer built in $outDir" -ForegroundColor Green
+    $setupExe = Get-ChildItem -LiteralPath $outDir -Filter 'Brain-*-Setup.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($setupExe) {
+        & $setupExe.FullName /S --dry-run
+        if ($LASTEXITCODE -ne 0) { throw "Installer dry-run failed" }
+    }
+
+    Write-Host "Installer built and verified in $outDir" -ForegroundColor Green
 } finally {
     Pop-Location
 }

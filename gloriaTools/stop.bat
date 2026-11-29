@@ -7,9 +7,11 @@ set "EXIT_CODE=%ERRORLEVEL%"
 if "%EXIT_CODE%" NEQ "0" (
     echo.
     echo [gloriaTools] Command failed with exit code %EXIT_CODE%.
-    echo %CMDCMDLINE% | findstr /I /C:"/c" >nul && (
+    setlocal enabledelayedexpansion
+    echo !CMDCMDLINE!| findstr /I /C:"%~nx0" >nul && (
         if /I "%CI%" NEQ "true" pause
     )
+    endlocal
 )
 exit /b %EXIT_CODE%
 # --- POWERSHELL_START ---
@@ -72,7 +74,7 @@ foreach ($procId in $pidsToCheck) {
     $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction SilentlyContinue
     if (-not $cim) { continue }
     $cmd = [string]$cim.CommandLine
-    if ($cmd -and ($cmd.IndexOf($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $cmd -match '(?i)gloria-tauri-dev-')) {
+    if ($cmd -and $cmd.IndexOf($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
         Write-Host "[stop] Stopping $($cim.Name) (PID $procId)..." -ForegroundColor Yellow
         Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
         $stopped++

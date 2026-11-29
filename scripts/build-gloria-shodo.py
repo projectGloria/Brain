@@ -23,13 +23,9 @@ from PIL import Image, ImageDraw, ImageFont
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HEAD_SVG_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "gloria-head.svg"
 OUT_TTF_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "GloriaShodo.ttf"
-BASE_CACHE_PATH = Path(
-    r"C:\Users\Nihil\.gemini\antigravity\brain\078878df-2c07-4f9e-a85f-3ee223338ec5\scratch\ofl-bases\YujiSyuku-Regular.ttf"
-)
+BASE_CACHE_PATH = REPO_ROOT / "scripts" / ".cache" / "YujiSyuku-Regular.ttf"
 BASE_URL = "https://github.com/google/fonts/raw/main/ofl/yujisyuku/YujiSyuku-Regular.ttf"
-PREVIEW_PATH = Path(
-    r"C:\Users\Nihil\.gemini\antigravity\brain\078878df-2c07-4f9e-a85f-3ee223338ec5\gloria-shodo-preview.png"
-)
+PREVIEW_PATH = REPO_ROOT / "scripts" / ".cache" / "gloria-shodo-preview.png"
 
 HEAD_CODEPOINT = 0xE800
 

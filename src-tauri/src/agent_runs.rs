@@ -473,12 +473,6 @@ pub fn start(app: AppHandle, req: AgentRunRequest) -> Result<AgentRunStarted, St
         .spawn()
         .map_err(|e| format!("Failed to start '{}': {e}", program.display()))?;
 
-    if built.prompt_on_stdin {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(req.prompt.trim().as_bytes());
-        }
-    }
-
     let cancelled = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = running().lock() {
         map.insert(
@@ -497,6 +491,15 @@ pub fn start(app: AppHandle, req: AgentRunRequest) -> Result<AgentRunStarted, St
     let err_t = child.stderr.take().map(|p| {
         pump(app.clone(), req.run_id.clone(), req.cli_id.clone(), p, "err", session_known.clone())
     });
+
+    if built.prompt_on_stdin {
+        if let Some(mut stdin) = child.stdin.take() {
+            let bytes = req.prompt.trim().as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            });
+        }
+    }
 
     let run_id = req.run_id.clone();
     let app_wait = app.clone();
@@ -538,7 +541,7 @@ pub fn cancel(run_id: &str) -> Result<bool, String> {
             None => return Ok(false),
         }
     };
-    kill_tree(pid)?;
+    clis::kill_tree(pid)?;
     Ok(true)
 }
 
@@ -546,32 +549,17 @@ pub fn cancel(run_id: &str) -> Result<bool, String> {
 pub fn cancel_all() {
     let pids: Vec<u32> = running()
         .lock()
-        .map(|m| m.values().map(|h| h.pid).collect())
+        .map(|m| {
+            m.values()
+                .map(|h| {
+                    h.cancelled.store(true, Ordering::Relaxed);
+                    h.pid
+                })
+                .collect()
+        })
         .unwrap_or_default();
     for pid in pids {
-        let _ = kill_tree(pid);
-    }
-}
-
-fn kill_tree(pid: u32) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let pid_s = pid.to_string();
-        clis::run_capture_pub(
-            Path::new("taskkill.exe"),
-            &["/PID", &pid_s, "/T", "/F"],
-            Duration::from_secs(15),
-        )
-        .map(|_| ())
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("kill")
-            .arg("-9")
-            .arg(pid.to_string())
-            .status()
-            .map(|_| ())
-            .map_err(|e| format!("Failed to stop process {pid}: {e}"))
+        let _ = clis::kill_tree(pid);
     }
 }
 
@@ -832,11 +820,16 @@ pub fn open_login(cli_id: &str) -> Result<(), String> {
     let (title, args) = login_args(cli_id)?;
     let program = clis::executable_for(cli_id)?;
     let exe = program.to_string_lossy().to_string();
-    if exe.chars().any(|c| "\"&|<>^%".contains(c)) {
+    if exe.chars().any(|c| "\"&|<>^%!".contains(c)) {
         return Err(format!("Cannot open a terminal for this path: {exe}"));
     }
+    let inner = if args.is_empty() {
+        format!("\"{exe}\"")
+    } else {
+        format!("\"{exe}\" {args}")
+    };
     let mut cmd = Command::new("cmd.exe");
-    cmd.raw_arg(format!("/D /C start \"{title}\" cmd.exe /K \"\"{exe}\" {args}\""))
+    cmd.raw_arg(format!("/D /C start \"{title}\" cmd.exe /K \"{inner}\""))
         .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -43,8 +43,11 @@ node_modules/
 !.yarn/versions/
 dist/
 
-# Rust
+# Rust / Tauri
 /target/
+src-tauri/target/
+src-tauri/gen/
+stage/
 
 # Python
 __pycache__/

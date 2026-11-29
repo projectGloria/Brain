@@ -86,12 +86,12 @@ Follow this exact top-to-bottom layout:
 
 # <App Name>
 
-<One-line app concrete description does. of the what>
+<One-line concrete description of what the app does.>
 
-<img src="[https://img.shields.io/badge/](https://img.shields.io/badge/)<Stack>-<Value>-<hex>?style=flat-square" alt="<Stack>" />
-<img src="[https://img.shields.io/badge/version-](https://img.shields.io/badge/version-)<x.y.z>-2b2d34?style=flat-square" alt="Version" />
-<img src="[https://img.shields.io/badge/](https://img.shields.io/badge/)<Platform>-<Target>-2b2d34?style=flat-square" alt="Platform" />
-<img src="[https://img.shields.io/github/last-commit/](https://img.shields.io/github/last-commit/)<owner>/<repo>?style=flat-square&color=<hex>" alt="Last commit" />
+<img src="https://img.shields.io/badge/<Stack>-<Value>-<hex>?style=flat-square" alt="<Stack>" />
+<img src="https://img.shields.io/badge/version-<x.y.z>-2b2d34?style=flat-square" alt="Version" />
+<img src="https://img.shields.io/badge/<Platform>-<Target>-2b2d34?style=flat-square" alt="Platform" />
+<img src="https://img.shields.io/github/last-commit/<owner>/<repo>?style=flat-square&color=<hex>" alt="Last commit" />
 
 <br /><br />
 
@@ -105,19 +105,19 @@ Follow this exact top-to-bottom layout:
 
 ## About
 
-<Single (e.g., accurate and concise, constraints exact is, key offline-only, paragraph: permissions required). runtime/dependencies, scope/mechanism, technically the tool what>
+<Single accurate, concise paragraph explaining what the tool does technically, its runtime/dependencies, scope/mechanism, and key constraints (e.g., offline-only, permissions required).>
 
 ## Features
 
-- **<Feature>** — <Concrete behavior code. in verified>
-- **<Feature>** — <Concrete behavior code. in verified>
+- **<Feature>** — <Concrete behavior verified in code.>
+- **<Feature>** — <Concrete behavior verified in code.>
 
 ## Screenshots
 
 <p align="center">
   <img src="<assets-dir>/screenshot-main.png" alt="<Short description>" width="720" />
   <br />
-  <em><One-line UI caption explaining italic shows. the what></em>
+  <em><One-line italic caption explaining what the UI shows.></em>
 </p>
 
 ## How it works
@@ -128,3 +128,25 @@ flowchart LR
     B --> C{"Decision Check"}
     C -- "Yes" --> D["Action / Output"]
     C -- "No" --> E["Fallback / Stop"]
+```
+
+## Installation
+
+<Exact install or build commands verified from manifests and scripts.>
+
+## Usage
+
+<Exact CLI commands, UI workflows, or entry points.>
+
+## Configuration
+
+<Real config files, environment variables, or settings keys; omit if none.>
+
+## Troubleshooting
+
+<Common failure modes and exact fixes verified in the codebase.>
+```
+
+### Phase 5: Verify
+- Confirm every file path, badge URL, command, and flag in `README.md` exists in the repo.
+- Confirm all temporary capture scripts and background processes are cleaned up.

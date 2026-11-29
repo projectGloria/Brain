@@ -177,6 +177,10 @@ export function useAgentRuns(onToast: Toast) {
     );
     return () => {
       disposed = true;
+      if (flushTimer.current !== null) {
+        window.clearTimeout(flushTimer.current);
+        flushTimer.current = null;
+      }
       unlisten.forEach((u) => u());
     };
   }, [checkAuth, flush, patch, queueLine]);
@@ -247,7 +251,9 @@ export function useAgentRuns(onToast: Toast) {
         lines: [],
         dropped: 0,
       };
-      setSessions((prev) => [session, ...prev]);
+      const next = [session, ...sessionsRef.current];
+      sessionsRef.current = next;
+      setSessions(next);
       await launch(key, o.prompt, null, session);
       return key;
     },

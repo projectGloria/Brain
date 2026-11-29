@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Download,
   FileCode2,
@@ -132,19 +132,26 @@ export function CliManagerView({
     onRunAction(cli, kind);
   };
 
+  const docSeqRef = useRef(0);
+
   const loadDoc = useCallback(
     async (t: EditorTarget) => {
+      const seq = ++docSeqRef.current;
       setDocLoading(true);
       setSaveError(null);
       try {
         const d = await api.readCliConfig(t.id, t.key);
+        if (seq !== docSeqRef.current) return;
         setTarget(t);
         setDoc(d);
         setDraft(d.content);
       } catch (err) {
+        if (seq !== docSeqRef.current) return;
         onToast("error", "Could not open config", String(err));
       } finally {
-        setDocLoading(false);
+        if (seq === docSeqRef.current) {
+          setDocLoading(false);
+        }
       }
     },
     [onToast]

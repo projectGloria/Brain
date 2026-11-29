@@ -7,9 +7,11 @@ set "EXIT_CODE=%ERRORLEVEL%"
 if "%EXIT_CODE%" NEQ "0" (
     echo.
     echo [gloriaTools] Command failed with exit code %EXIT_CODE%.
-    echo %CMDCMDLINE% | findstr /I /C:"%~nx0" >nul && (
+    setlocal enabledelayedexpansion
+    echo !CMDCMDLINE!| findstr /I /C:"%~nx0" >nul && (
         if /I "%CI%" NEQ "true" pause
     )
+    endlocal
 )
 exit /b %EXIT_CODE%
 # --- POWERSHELL_START ---
@@ -48,8 +50,9 @@ Invoke-Step 'Rust lint (cargo clippy)' {
 
 Invoke-Step 'Version manifest sync' {
     $pkg = (Get-Content -Raw -LiteralPath 'package.json' -Encoding UTF8 | ConvertFrom-Json).version
-    $pkgLockRaw = Get-Content -Raw -LiteralPath 'package-lock.json' -Encoding UTF8
-    $pkgLock = if ($pkgLockRaw -match '"version"\s*:\s*"([^"]+)"') { $Matches[1] } else { '<missing>' }
+    $pkgLockJson = Get-Content -Raw -LiteralPath 'package-lock.json' -Encoding UTF8 | ConvertFrom-Json
+    $pkgLock = if ($pkgLockJson.version) { $pkgLockJson.version } else { '<missing>' }
+    $pkgLockRoot = if ($pkgLockJson.packages -and $pkgLockJson.packages.'' -and $pkgLockJson.packages.''.version) { $pkgLockJson.packages.''.version } else { '<missing>' }
     $tauriConf = (Get-Content -Raw -LiteralPath 'src-tauri/tauri.conf.json' -Encoding UTF8 | ConvertFrom-Json).version
 
     $cargoTomlRaw = Get-Content -Raw -LiteralPath 'src-tauri/Cargo.toml' -Encoding UTF8
@@ -63,7 +66,8 @@ Invoke-Step 'Version manifest sync' {
 
     $map = [ordered]@{
         'package.json'          = $pkg
-        'package-lock.json'     = $pkgLock
+        'package-lock (top)'    = $pkgLock
+        'package-lock (root)'   = $pkgLockRoot
         'src-tauri/Cargo.toml'  = $cargoTomlVer
         'src-tauri/Cargo.lock'  = $cargoLockVer
         'src-tauri/tauri.conf.json' = $tauriConf

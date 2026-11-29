@@ -113,11 +113,7 @@ pub fn render_init_skill(repo_root: &Path, tool: &str) -> Result<Option<String>,
     );
 
     Ok(Some(if tool == "claude-code" {
-        let claude_body = body
-            .replace("If the user's invocation starts with", "If `$ARGUMENTS` starts with")
-            .replace("If the user's invocation text is exactly", "If `$ARGUMENTS` is exactly")
-            .replace("If neither the invocation text nor", "If neither `$ARGUMENTS` nor");
-        format!("{claude_header}{claude_body}")
+        format!("{claude_header}{body}")
     } else {
         format!("{std_header}{body}")
     }))
@@ -141,16 +137,39 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
 /// Replaces `<install_root>/<name>` with the source folder (or the rendered init skill).
 fn install_one(repo_root: &Path, tool: &str, install_root: &Path, name: &str) -> Result<(), String> {
     let dst = install_root.join(name);
-    if dst.exists() {
-        fs::remove_dir_all(&dst).map_err(|e| format!("Failed to replace '{}': {e}", dst.display()))?;
-    }
     if name == INIT_SKILL {
-        if let Some(text) = render_init_skill(repo_root, tool)? {
+        let rendered = render_init_skill(repo_root, tool)?;
+        if dst.exists() {
+            fs::remove_dir_all(&dst).map_err(|e| format!("Failed to replace '{}': {e}", dst.display()))?;
+        }
+        if let Some(text) = rendered {
             write_utf8_no_bom(&dst.join("SKILL.md"), &text)?;
         }
         Ok(())
     } else {
-        copy_dir(&repo_root.join("skills").join(name), &dst)
+        let src = repo_root.join("skills").join(name);
+        if !src.is_dir() {
+            return Err(format!("Source skill folder '{}' does not exist", src.display()));
+        }
+        let stage = install_root.join(format!(".{name}.brain-stage-{}", std::process::id()));
+        if stage.exists() {
+            let _ = fs::remove_dir_all(&stage);
+        }
+        if let Err(e) = copy_dir(&src, &stage) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+        if dst.exists() {
+            if let Err(e) = fs::remove_dir_all(&dst) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("Failed to replace '{}': {e}", dst.display()));
+            }
+        }
+        if let Err(e) = fs::rename(&stage, &dst) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("Failed to move '{}' into place: {e}", dst.display()));
+        }
+        Ok(())
     }
 }
 
@@ -278,4 +297,25 @@ pub fn save_skill(repo_root: &Path, tool: &str, skill_name: &str, content: &str)
         installed_path: installed_path.to_string_lossy().to_string(),
         content: normalized,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_init_skill_includes_brain_cmd_and_tool_headers() {
+        let repo_root = Path::new("..");
+        if !repo_root.join("brain").join("init.md").is_file() {
+            return;
+        }
+        let claude = render_init_skill(repo_root, "claude-code").unwrap().unwrap();
+        assert!(claude.contains("disable-model-invocation: true"));
+        assert!(claude.contains(r#"%USERPROFILE%\.brain\brain.cmd"#));
+        assert!(claude.contains("## Non-Negotiable Rules"));
+
+        let codex = render_init_skill(repo_root, "codex").unwrap().unwrap();
+        assert!(!codex.contains("disable-model-invocation"));
+        assert!(codex.contains(r#"%USERPROFILE%\.brain\brain.cmd"#));
+    }
 }

@@ -108,7 +108,8 @@ fn extract_description(content: &str) -> String {
 }
 
 fn parse_port_from_url(url: &str) -> Option<u16> {
-    let re = Regex::new(r":(\d{2,5})").ok()?;
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r":(\d{2,5})").expect("valid port regex"));
     let cap = re.captures(url)?;
     cap.get(1)?.as_str().parse::<u16>().ok()
 }
@@ -225,11 +226,11 @@ fn detect_profile(repo_root: &Path) -> RepoProfile {
             let vp = repo_root.join(vc);
             if vp.is_file() {
                 if let Ok(raw) = read_utf8(&vp) {
-                    if let Ok(re) = Regex::new(r"port\s*:\s*(\d{2,5})") {
-                        if let Some(cap) = re.captures(&raw) {
-                            p.default_port =
-                                cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok());
-                        }
+                    static PORT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+                    let re = PORT_RE.get_or_init(|| Regex::new(r"port\s*:\s*(\d{2,5})").expect("valid vite port regex"));
+                    if let Some(cap) = re.captures(&raw) {
+                        p.default_port =
+                            cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok());
                     }
                 }
                 break;
@@ -682,8 +683,8 @@ fn render_pack_bat(p: &RepoProfile) -> Option<(String, String)> {
          $proc = Start-Process -FilePath $setupExe -ArgumentList '/S --dry-run' -Wait -PassThru\n\
          if ($proc.ExitCode -ne 0) {{ throw \"Installer dry-run failed with exit code $($proc.ExitCode)\" }}\n\
          Write-Host \"[pack] Success: $setupExe (dry-run ExitCode=0)\" -ForegroundColor Green\n",
-        app = p.app_name,
-        exe = p.main_exe.as_deref().unwrap_or("App.exe"),
+        app = p.app_name.replace('\'', "''"),
+        exe = p.main_exe.as_deref().unwrap_or("App.exe").replace('\'', "''"),
     );
 
     Some((desc.to_string(), wrap_bat(desc, &body)))
@@ -771,11 +772,12 @@ fn render_stop_bat(p: &RepoProfile) -> (String, String) {
         .unwrap_or("");
 
     let exe_block = if !proc_stem.is_empty() {
+        let ps_stem = proc_stem.replace('\'', "''");
         format!(
-            "Get-Process -Name '{proc_stem}' -ErrorAction SilentlyContinue | ForEach-Object {{\n\
+            "Get-Process -Name '{ps_stem}' -ErrorAction SilentlyContinue | ForEach-Object {{\n\
              \t$procPath = $null; try {{ $procPath = $_.Path }} catch {{}}\n\
              \tif ($procPath -and $procPath.StartsWith($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {{\n\
-             \t\tWrite-Host \"[stop] Stopping {proc_stem}.exe (PID $($_.Id))...\" -ForegroundColor Yellow\n\
+             \t\tWrite-Host \"[stop] Stopping {ps_stem}.exe (PID $($_.Id))...\" -ForegroundColor Yellow\n\
              \t\tStop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue\n\
              \t\t$stopped++\n\
              \t}}\n\
@@ -1079,6 +1081,15 @@ pub fn scan_repos(repo_paths: &[String]) -> Vec<DnaProjectSummary> {
 }
 
 pub fn create_tools(repo_path: &Path, tool_names: Option<&[String]>) -> DnaApplyResult {
+    if !repo_path.is_dir() {
+        return DnaApplyResult {
+            repo_path: repo_path.to_string_lossy().to_string(),
+            ok: false,
+            written: Vec::new(),
+            skipped_custom: Vec::new(),
+            error: Some(format!("Repository folder '{}' does not exist.", repo_path.display())),
+        };
+    }
     let inspect = inspect_repo(repo_path);
     let tools_dir = repo_path.join("gloriaTools");
     if let Err(e) = fs::create_dir_all(&tools_dir) {

@@ -302,6 +302,15 @@ pub(crate) fn run_capture_pub(
     run_capture(program, args, timeout).map(|o| (o.exit_code, o.stdout, o.stderr, o.timed_out))
 }
 
+pub(crate) fn run_capture_in_dir_pub(
+    program: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<(Option<i32>, String, String, bool), String> {
+    run_capture_in_dir(program, args, cwd, timeout).map(|o| (o.exit_code, o.stdout, o.stderr, o.timed_out))
+}
+
 fn classify_source(exe: &Path) -> String {
     let p = normalize_path(exe).to_ascii_lowercase();
     let under = |dir: Option<PathBuf>| {
@@ -320,7 +329,10 @@ fn classify_source(exe: &Path) -> String {
 }
 
 pub fn parse_version(text: &str) -> Option<String> {
-    let re = Regex::new(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?)").expect("valid version regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?)").expect("valid version regex")
+    });
     re.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
 }
 
@@ -395,7 +407,20 @@ fn inherited_host_vars(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<st
 }
 
 fn run_capture(program: &Path, args: &[&str], timeout: Duration) -> Result<RunOutput, String> {
-    let mut child = base_command(program, args)
+    run_capture_in_dir(program, args, None, timeout)
+}
+
+fn run_capture_in_dir(
+    program: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<RunOutput, String> {
+    let mut cmd = base_command(program, args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start '{}': {e}", program.display()))?;
 
@@ -422,7 +447,7 @@ fn run_capture(program: &Path, args: &[&str], timeout: Duration) -> Result<RunOu
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) if start.elapsed() > timeout => {
-                let _ = child.kill();
+                let _ = kill_tree(child.id());
                 timed_out = true;
                 break child.wait().ok();
             }
@@ -441,10 +466,33 @@ fn run_capture(program: &Path, args: &[&str], timeout: Duration) -> Result<RunOu
     })
 }
 
+pub(crate) fn kill_tree(pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let pid_s = pid.to_string();
+        run_capture_pub(
+            Path::new("taskkill.exe"),
+            &["/PID", &pid_s, "/T", "/F"],
+            Duration::from_secs(15),
+        )
+        .map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to stop process {pid}: {e}"))
+    }
+}
+
 /// Decodes console output and drops winget's spinner / progress-bar noise.
 pub(crate) fn clean_output(bytes: &[u8]) -> String {
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    let ansi = ANSI_RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").expect("valid ansi regex"));
     let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
-    let ansi = Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").expect("valid ansi regex");
     let text = ansi.replace_all(&text, "");
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
@@ -804,9 +852,15 @@ pub fn save_config(id: &str, key: &str, content: &str) -> Result<CliConfigDocume
         let bak = PathBuf::from(format!("{}.bak", path.to_string_lossy()));
         fs::copy(&path, &bak).map_err(|e| format!("Failed to back up to '{}': {e}", bak.display()))?;
     }
-    let tmp = PathBuf::from(format!("{}.brain-tmp", path.to_string_lossy()));
-    fs::write(&tmp, content.as_bytes())
-        .map_err(|e| format!("Failed to write '{}': {e}", tmp.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = PathBuf::from(format!("{}.brain-tmp-{}-{}", path.to_string_lossy(), std::process::id(), nanos));
+    fs::write(&tmp, content.as_bytes()).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to write '{}': {e}", tmp.display())
+    })?;
     fs::rename(&tmp, &path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Failed to replace '{}': {e}", path.display())

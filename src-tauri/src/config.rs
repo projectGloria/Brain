@@ -129,7 +129,36 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| format!("Failed to write config {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("Failed to write config {}: {e}", path.display()))
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), nanos));
+    fs::write(&tmp, json).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to write config {}: {e}", tmp.display())
+    })?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to write config {}: {e}", path.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_round_trips_through_json() {
+        let cfg = AppConfig {
+            brain_repo_path: Some(r"C:\Users\you\Desktop\projectGloria\Brain".to_string()),
+            scan_roots: vec![r"C:\Users\you\Desktop\projectGloria".to_string()],
+            custom_repos: vec![r"C:\Users\you\Desktop\other".to_string()],
+        };
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.brain_repo_path, cfg.brain_repo_path);
+        assert_eq!(parsed.scan_roots, cfg.scan_roots);
+        assert_eq!(parsed.custom_repos, cfg.custom_repos);
+    }
 }

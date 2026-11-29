@@ -58,28 +58,33 @@ pub fn resolve_brain_dir(brain_repo_path: Option<&str>, master_dir: &Path) -> Re
 }
 
 fn parse_frontmatter(raw: &str) -> (Vec<String>, String, Option<String>, String) {
-    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
-    if !norm.starts_with("---\n") {
-        return (Vec::new(), "inline".to_string(), None, norm);
-    }
-
-    let rest = &norm[4..];
-    let Some(end_idx) = rest.find("\n---") else {
-        return (Vec::new(), "inline".to_string(), None, norm);
+    let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let norm = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    let Some(rest) = norm.strip_prefix("---\n") else {
+        return (vec!["always".to_string()], "inline".to_string(), None, norm);
     };
 
-    let fm_block = &rest[..end_idx];
-    let after_marker = &rest[end_idx + 4..];
-    let body = after_marker
-        .strip_prefix('\n')
-        .unwrap_or(after_marker)
-        .to_string();
+    let mut fm_lines = Vec::new();
+    let mut body_start = None;
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_end_matches('\n') == "---" {
+            body_start = Some(offset);
+            break;
+        }
+        fm_lines.push(line.trim_end_matches('\n'));
+    }
+    let Some(start) = body_start else {
+        return (vec!["always".to_string()], "inline".to_string(), None, norm);
+    };
+    let body = rest[start..].to_string();
 
     let mut apply_when = Vec::new();
-    let mut mode = "inline".to_string();
+    let mut mode = None;
     let mut trigger = None;
 
-    for line in fm_block.lines() {
+    for line in fm_lines {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -89,22 +94,34 @@ fn parse_frontmatter(raw: &str) -> (Vec<String>, String, Option<String>, String)
             let val = v.trim();
             match key.as_str() {
                 "apply_when" => {
-                    apply_when = val
+                    let inner = val.trim_start_matches('[').trim_end_matches(']');
+                    apply_when = inner
                         .split(',')
-                        .map(|s| s.trim().to_string())
+                        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
                 }
                 "mode" if !val.is_empty() => {
-                    mode = val.to_string();
+                    mode = Some(val.trim_matches(|c| c == '"' || c == '\'').to_string());
                 }
                 "trigger" if !val.is_empty() => {
-                    trigger = Some(val.to_string());
+                    trigger = Some(val.trim_matches(|c| c == '"' || c == '\'').to_string());
                 }
                 _ => {}
             }
         }
     }
+
+    if apply_when.is_empty() {
+        apply_when.push("always".to_string());
+    }
+    let mode = mode.unwrap_or_else(|| {
+        if body.lines().filter(|l| !l.trim().is_empty()).count() > 15 {
+            "reference".to_string()
+        } else {
+            "inline".to_string()
+        }
+    });
 
     (apply_when, mode, trigger, body)
 }
@@ -117,8 +134,8 @@ fn build_rule_document(name: &str, path: &Path, raw: String) -> RuleDocument {
     } else {
         detect_stubs(&raw)
     };
-    let norm = raw.replace("\r\n", "\n");
-    let has_non_negotiable_marker = norm.contains("## Non-Negotiable Rules\n");
+    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let has_non_negotiable_marker = norm.lines().any(|l| l.trim_end() == "## Non-Negotiable Rules");
     let (apply_when, mode, trigger, body) = if is_init {
         (vec!["compiler".to_string()], "prompt".to_string(), None, norm)
     } else {
@@ -326,7 +343,7 @@ fn sanitize_rule_filename(name: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_rule_filename;
+    use super::{parse_frontmatter, sanitize_rule_filename};
 
     #[test]
     fn rejects_drive_relative_and_odd_names() {
@@ -335,5 +352,20 @@ mod tests {
         assert!(sanitize_rule_filename("a b.md").is_err());
         assert!(sanitize_rule_filename("workflow.txt").is_err());
         assert_eq!(sanitize_rule_filename(" local-notes.md ").unwrap(), "local-notes.md");
+    }
+
+    #[test]
+    fn parse_frontmatter_handles_bom_brackets_quotes_and_defaults() {
+        let raw = "\u{FEFF}---\r\napply_when: [\"desktop-gui\", 'windows-app']\r\nmode: \"reference\"\r\ntrigger: 'Before packaging'\r\n---\r\n# Body\r\n- Rule\r\n";
+        let (apply_when, mode, trigger, body) = parse_frontmatter(raw);
+        assert_eq!(apply_when, vec!["desktop-gui", "windows-app"]);
+        assert_eq!(mode, "reference");
+        assert_eq!(trigger.as_deref(), Some("Before packaging"));
+        assert_eq!(body, "# Body\n- Rule\n");
+
+        let (def_when, def_mode, def_trig, _) = parse_frontmatter("# Plain rule\n- Item\n");
+        assert_eq!(def_when, vec!["always"]);
+        assert_eq!(def_mode, "inline");
+        assert!(def_trig.is_none());
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckSquare,
   Dna,
@@ -15,6 +15,7 @@ import type {
   DnaApplyResult,
   DnaProjectInspect,
   DnaProjectSummary,
+  ToastItem,
 } from "../types";
 
 const DNA_STATUS_HELP: Record<string, string> = {
@@ -38,6 +39,7 @@ interface DnaViewProps {
   onCreateTools: (repoPath: string, toolNames?: string[]) => Promise<DnaApplyResult | null>;
   onCreateMissing: (repoPaths: string[]) => Promise<void>;
   onOpenFolder: (path: string) => void;
+  onToast: (tone: ToastItem["tone"], title: string, detail?: string) => void;
 }
 
 type Filter = "all" | "MISSING" | "OUTDATED" | "READY";
@@ -67,6 +69,7 @@ export function DnaView({
   onCreateTools,
   onCreateMissing,
   onOpenFolder,
+  onToast,
 }: DnaViewProps) {
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
@@ -85,10 +88,14 @@ export function DnaView({
     }
   }, [projects, selectedPath]);
 
+  const inspectSeqRef = useRef(0);
+
   const loadInspect = async (repoPath: string) => {
+    const seq = ++inspectSeqRef.current;
     setInspectLoading(true);
     try {
       const data = await api.dnaInspectRepo(repoPath);
+      if (seq !== inspectSeqRef.current) return;
       setInspectData(data);
       const selectable = data.tools.filter((t) => t.status !== "CUSTOM").map((t) => t.file_name);
       setCheckedTools(new Set(selectable));
@@ -97,8 +104,14 @@ export function DnaView({
           ? prev
           : data.tools[0]?.file_name ?? null
       );
+    } catch (err) {
+      if (seq !== inspectSeqRef.current) return;
+      setInspectData(null);
+      onToast("error", "Could not inspect repository", String(err));
     } finally {
-      setInspectLoading(false);
+      if (seq === inspectSeqRef.current) {
+        setInspectLoading(false);
+      }
     }
   };
 
@@ -278,7 +291,15 @@ export function DnaView({
                   <div
                     key={p.repo_path}
                     className={`dna-project-row ${isSelected ? "selected" : ""}`}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setSelectedPath(p.repo_path)}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                        e.preventDefault();
+                        setSelectedPath(p.repo_path);
+                      }
+                    }}
                   >
                     <div style={{ minWidth: 0 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -386,7 +407,14 @@ export function DnaView({
                     <div
                       key={t.file_name}
                       className={`dna-tool-chip ${isActive ? "active" : ""}`}
+                      tabIndex={0}
                       onClick={() => setActiveToolName(t.file_name)}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                          e.preventDefault();
+                          setActiveToolName(t.file_name);
+                        }
+                      }}
                     >
                       {!isCustom && (
                         <button

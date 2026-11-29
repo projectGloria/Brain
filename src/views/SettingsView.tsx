@@ -2,13 +2,14 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, FolderOpen, FolderPlus, Save, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useUnsavedGuard } from "../hooks/useUnsavedGuard";
-import type { AppConfig, AppStateSnapshot } from "../types";
+import type { AppConfig, AppStateSnapshot, ToastItem } from "../types";
 
 interface SettingsViewProps {
   appState: AppStateSnapshot;
   onSaveConfig: (cfg: AppConfig) => Promise<void>;
   onRemoveLegacy: () => Promise<void>;
   onOpenFolder: (path: string) => void;
+  onToast: (tone: ToastItem["tone"], title: string, detail?: string) => void;
 }
 
 export function SettingsView({
@@ -16,6 +17,7 @@ export function SettingsView({
   onSaveConfig,
   onRemoveLegacy,
   onOpenFolder,
+  onToast,
 }: SettingsViewProps) {
   const [brainRepoPath, setBrainRepoPath] = useState(
     appState.config.brain_repo_path ?? ""
@@ -53,7 +55,7 @@ export function SettingsView({
         return selected;
       }
     } catch (err) {
-      window.alert(`Could not open the folder picker: ${String(err)}`);
+      onToast("error", "Could not open folder picker", String(err));
     }
     return null;
   };
@@ -261,6 +263,7 @@ export function SettingsView({
                   <button
                     type="button"
                     className="btn btn-sm"
+                    aria-label="Open master directory in Explorer"
                     onClick={() => onOpenFolder(appState.master_dir)}
                   >
                     <FolderOpen size={12} />
@@ -285,6 +288,7 @@ export function SettingsView({
                     <button
                       type="button"
                       className="btn btn-sm"
+                      aria-label={`Open ${tp.label} skills directory in Explorer`}
                       onClick={() => onOpenFolder(tp.path)}
                     >
                       <FolderOpen size={12} />

@@ -160,7 +160,10 @@ export function RuleEditorView({
 
   const hasInitMarker = useMemo(() => {
     if (!doc?.is_init) return true;
-    return draftRaw.replace(/\r\n/g, "\n").includes("## Non-Negotiable Rules\n");
+    return draftRaw
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .some((l) => l.trimEnd() === "## Non-Negotiable Rules");
   }, [doc?.is_init, draftRaw]);
 
   /** Rewrites only the frontmatter keys a control changed; the body is untouched. */
@@ -505,7 +508,7 @@ export function RuleEditorView({
               <div className="alert-strip error">
                 <ShieldAlert size={15} style={{ flexShrink: 0 }} />
                 <span>
-                  <code>Sync-SkillFilesFromInit</code> slices <code>brain/init.md</code>{" "}
+                  <code>skills::render_init_skill</code> slices <code>brain/init.md</code>{" "}
                   at the exact heading <code>## Non-Negotiable Rules</code>. Restore that
                   heading before saving.
                 </span>

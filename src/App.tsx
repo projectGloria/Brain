@@ -68,6 +68,15 @@ export function App() {
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastIdRef = useRef(1);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
 
   const pushToast = useCallback(
     (tone: ToastItem["tone"], title: string, detail?: string) => {
@@ -75,9 +84,11 @@ export function App() {
       setToasts((prev) => [...prev.slice(-3), { id, tone, title, detail }]);
       // Errors stay until dismissed so they can be read and copied.
       if (tone !== "error") {
-        window.setTimeout(() => {
+        const timerId = window.setTimeout(() => {
+          toastTimersRef.current.delete(id);
           setToasts((prev) => prev.filter((t) => t.id !== id));
         }, 4200);
+        toastTimersRef.current.set(id, timerId);
       }
     },
     []
@@ -88,8 +99,14 @@ export function App() {
   const [runPreset, setRunPreset] = useState<AgentRunPreset | null>(null);
   const [queriesModalOpen, setQueriesModalOpen] = useState(false);
   const [inspectedReleaseRepo, setInspectedReleaseRepo] = useState<string | null>(null);
+  const queryStartsRef = useRef<Record<string, number>>({});
 
   const dismissToast = useCallback((id: number) => {
+    const timerId = toastTimersRef.current.get(id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
@@ -504,17 +521,25 @@ export function App() {
       });
     }
 
+    const getStart = (id: string) => {
+      if (!queryStartsRef.current[id]) {
+        queryStartsRef.current[id] = Date.now();
+      }
+      return queryStartsRef.current[id];
+    };
+
     for (const [cliId, kind] of Object.entries(cliBusy)) {
       if (!kind) continue;
+      const qid = `cli:${cliId}`;
       const name = clis.find((c) => c.id === cliId)?.name ?? cliId;
       list.push({
-        id: `cli:${cliId}`,
+        id: qid,
         kind: "cli",
         shortLabel: `${kind === "install" ? "Installing" : "Updating"} ${name}`,
         title: `${kind === "install" ? "Installing" : "Updating"} ${name}`,
         subtitle: "Package manager running in background",
         lastLine: null,
-        startedAt: Date.now(),
+        startedAt: getStart(qid),
         onInspect: () => {
           setQueriesModalOpen(false);
           setActiveTab("runs");
@@ -530,7 +555,7 @@ export function App() {
         title: "Compile & Deploy Brain",
         subtitle: "Compiling init.md and syncing ~/.brain",
         lastLine: null,
-        startedAt: Date.now(),
+        startedAt: getStart("brain:install"),
       });
     }
 
@@ -542,8 +567,15 @@ export function App() {
         title: "Batch Sync .brain/",
         subtitle: "Mirroring ~/.brain/*.md into repositories",
         lastLine: null,
-        startedAt: Date.now(),
+        startedAt: getStart("brain:sync-all"),
       });
+    }
+
+    const activeIds = new Set(list.map((q) => q.id));
+    for (const key of Object.keys(queryStartsRef.current)) {
+      if (!activeIds.has(key)) {
+        delete queryStartsRef.current[key];
+      }
     }
 
     return list;
@@ -760,6 +792,7 @@ export function App() {
                 onCreateTools={handleCreateDnaTools}
                 onCreateMissing={handleCreateDnaMissing}
                 onOpenFolder={handleOpenFolder}
+                onToast={pushToast}
               />
             )}
 
@@ -770,6 +803,8 @@ export function App() {
                 releaseRuns={releaseRuns}
                 onRescan={refreshRepos}
                 onOpenFolder={handleOpenFolder}
+                onOpenRelease={setInspectedReleaseRepo}
+                onToast={pushToast}
               />
             )}
 
@@ -780,6 +815,7 @@ export function App() {
                   onSaveConfig={handleSaveConfig}
                   onRemoveLegacy={handleRemoveLegacy}
                   onOpenFolder={handleOpenFolder}
+                  onToast={pushToast}
                 />
               ) : (
                 <div className="view-scroll">
@@ -796,7 +832,11 @@ export function App() {
         <ToastHost toasts={toasts} onDismiss={dismissToast} />
 
         {queriesModalOpen && (
-          <QueriesModal queries={activeQueries} onClose={() => setQueriesModalOpen(false)} />
+          <QueriesModal
+            queries={activeQueries}
+            onClose={() => setQueriesModalOpen(false)}
+            onToast={pushToast}
+          />
         )}
 
         {inspectedReleaseRepo && (
@@ -809,6 +849,7 @@ export function App() {
             }
             runs={releaseRuns}
             onClose={() => setInspectedReleaseRepo(null)}
+            onToast={pushToast}
           />
         )}
       </div>

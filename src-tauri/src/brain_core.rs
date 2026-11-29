@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use crate::config::{legacy_skill_dir, legacy_skill_dirs};
 
@@ -151,14 +153,28 @@ pub fn normalize_text(raw: &str) -> String {
 }
 
 pub fn write_utf8_no_bom(path: &Path, content: &str) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
         }
     }
-    fs::write(path, content.as_bytes())
-        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!(
+        "{}.brain-tmp-{}-{}",
+        path.to_string_lossy(),
+        std::process::id(),
+        seq
+    ));
+    fs::write(&tmp, content.as_bytes()).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to write '{}': {e}", tmp.display())
+    })?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to replace '{}': {e}", path.display())
+    })
 }
 
 /// A single path segment made only of `[A-Za-z0-9._-]`, not starting with `.` and
@@ -295,9 +311,12 @@ pub fn compute_brain_fingerprint(
 }
 
 pub fn detect_stubs(content: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
     let norm = content.replace("\r\n", "\n").replace('\r', "\n");
-    let re = Regex::new(r"(?m)^[ \t]*-[ \t]+(?:\*\*[^*\n]+\*\*:?[ \t]*)?<[^`>\n]+>[ \t]*$")
-        .expect("valid stub regex");
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*-[ \t]+(?:\*\*[^*\n]+\*\*:?[ \t]*)?<[^`>\n]+>[ \t]*$")
+            .expect("valid stub regex")
+    });
     re.find_iter(&norm)
         .map(|m| m.as_str().trim().to_string())
         .collect()
@@ -615,16 +634,29 @@ pub fn sync_project_with(
         }
     }
 
-    let git_dir = repo_path.join(".git");
+    let git_entry = repo_path.join(".git");
+    let resolved_git_dir = if git_entry.is_dir() {
+        Some(git_entry)
+    } else if git_entry.is_file() {
+        read_utf8(&git_entry)
+            .ok()
+            .and_then(|s| s.lines().next().map(str::to_string))
+            .and_then(|l| l.trim().strip_prefix("gitdir:").map(|p| repo_path.join(p.trim())))
+            .filter(|p| p.is_dir())
+    } else {
+        None
+    };
     let mut git_excluded = false;
-    if git_dir.is_dir() {
+    if let Some(git_dir) = resolved_git_dir {
         let exclude_path = git_dir.join("info").join("exclude");
         let existing = if exclude_path.is_file() {
             read_utf8(&exclude_path)?
         } else {
             String::new()
         };
-        let exclude_re = Regex::new(r"(?m)^\s*\.brain/?\s*$").expect("valid exclude regex");
+        static EXCLUDE_RE: OnceLock<Regex> = OnceLock::new();
+        let exclude_re =
+            EXCLUDE_RE.get_or_init(|| Regex::new(r"(?m)^\s*\.brain/?\s*$").expect("valid exclude regex"));
         if !exclude_re.is_match(&existing) {
             let mut updated = existing;
             if !updated.is_empty() && !updated.ends_with('\n') {
@@ -722,10 +754,13 @@ pub fn sync_project_with(
 
 /// `(fingerprint, repo hash)` from a `<!-- brain-sync: <fp> [repo: <hash>] -->` line.
 pub fn parse_marker(line: &str) -> Option<(String, Option<String>)> {
-    let re = Regex::new(
-        r"<!--\s*brain-sync:\s*([0-9a-fA-F]{12})\b(?:\s+repo:\s*([0-9a-fA-F]{12})\b)?",
-    )
-    .expect("valid marker regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"<!--\s*brain-sync:\s*([0-9a-fA-F]{12})\b(?:\s+repo:\s*([0-9a-fA-F]{12})\b)?",
+        )
+        .expect("valid marker regex")
+    });
     let c = re.captures(line)?;
     Some((
         c.get(1)?.as_str().to_ascii_lowercase(),
@@ -974,9 +1009,7 @@ pub fn write_brain_cmd_shim(master_dir: &Path) -> Option<String> {
         return None;
     }
     let shim = master_dir.join("brain.cmd");
-    let body = format!("@echo off
-\"{}\" %*
-", exe.display());
+    let body = format!("@echo off\r\n\"{}\" %*\r\n", exe.display());
     if read_utf8(&shim).ok().as_deref() != Some(body.as_str()) {
         write_utf8_no_bom(&shim, &body).ok()?;
     }
@@ -1000,10 +1033,18 @@ pub fn remove_legacy_skill() -> Result<bool, String> {
 pub fn normalize_path(p: &Path) -> String {
     let base = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let s = base.to_string_lossy().replace('/', "\\");
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let owned_unc;
+    let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        owned_unc = format!(r"\\{rest}");
+        owned_unc.as_str()
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s)
+    };
     let trimmed = s.trim_end_matches('\\');
     if trimmed.ends_with(':') {
         format!("{trimmed}\\")
+    } else if trimmed.is_empty() && s.starts_with('\\') {
+        r"\".to_string()
     } else {
         trimmed.to_string()
     }
@@ -1117,5 +1158,30 @@ mod tests {
             assert_eq!(fp.len(), 12);
             assert!(fp.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         }
+    }
+
+    #[test]
+    fn normalize_path_handles_unc_and_extended_prefixes() {
+        assert_eq!(
+            normalize_path(Path::new(r"\\?\UNC\server\share\dir\")),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            normalize_path(Path::new(r"\\?\C:\Projects\Brain\")),
+            r"C:\Projects\Brain"
+        );
+    }
+
+    #[test]
+    fn parse_marker_extracts_brain_and_repo_hashes() {
+        assert_eq!(
+            parse_marker("<!-- brain-sync: 5c5ab84327c4 repo: ad83871fa3b2 -->"),
+            Some(("5c5ab84327c4".to_string(), Some("ad83871fa3b2".to_string())))
+        );
+        assert_eq!(
+            parse_marker("<!-- brain-sync: ABCDEF123456 -->"),
+            Some(("abcdef123456".to_string(), None))
+        );
+        assert_eq!(parse_marker("no marker here"), None);
     }
 }

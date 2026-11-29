@@ -4,4 +4,5 @@ dist/
 stage/
 src-tauri/target/
 src-tauri/gen/
+scripts/.cache/
 *.log
