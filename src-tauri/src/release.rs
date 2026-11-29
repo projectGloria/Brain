@@ -1248,13 +1248,20 @@ fn porcelain_paths(repo: &Path) -> Vec<String> {
         return Vec::new();
     };
     out.lines()
-        .filter(|l| l.len() > 3)
-        .map(|l| {
-            let path = &l[3..];
+        .filter(|l| l.len() > 2)
+        .filter_map(|l| {
+            // `clean_output` trims leading whitespace on the first line, turning ` M path` into `M path`.
+            let path = if l.as_bytes().get(2) == Some(&b' ') {
+                &l[3..]
+            } else if l.as_bytes().get(1) == Some(&b' ') {
+                &l[2..]
+            } else {
+                return None;
+            };
             let path = path.rsplit(" -> ").next().unwrap_or(path);
-            path.trim().trim_matches('"').replace('\\', "/")
+            let cleaned = path.trim().trim_matches('"').replace('\\', "/");
+            (!cleaned.is_empty()).then_some(cleaned)
         })
-        .filter(|p| !p.is_empty())
         .collect()
 }
 
