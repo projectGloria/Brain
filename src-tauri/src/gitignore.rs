@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use crate::brain_core::{normalize_text, read_utf8, write_utf8_no_bom};
 
 pub const DEFAULT_TEMPLATE: &str = "\
+# --- Gloria files ---
+gloriaTools/
+AGENTS.md
+CLAUDE.md
+
 # --- OS junk ---
 .DS_Store
 Thumbs.db
@@ -232,13 +237,8 @@ pub fn apply(repo_path: &Path, brain_repo: Option<&Path>) -> Result<bool, String
     let previous_existed = target.is_file();
     let existing = if previous_existed { read_utf8(&target)? } else { String::new() };
     let content = merge(&template, &existing);
-    if previous_existed {
-        if normalize_text(&existing) == normalize_text(&content) {
-            return Ok(true);
-        }
-        let backup = repo_path.join(".gitignore.bak");
-        fs::write(&backup, existing.as_bytes())
-            .map_err(|e| format!("Failed to back up '{}': {e}", target.display()))?;
+    if previous_existed && normalize_text(&existing) == normalize_text(&content) {
+        return Ok(true);
     }
     fs::write(&target, content.as_bytes())
         .map_err(|e| format!("Failed to write '{}': {e}", target.display()))?;
@@ -310,7 +310,7 @@ mod tests {
         let merged = read_utf8(&repo.join(".gitignore")).unwrap();
         assert!(merged.starts_with("node_modules/\ndist/\n"));
         assert!(merged.contains("secret.db"));
-        assert_eq!(read_utf8(&repo.join(".gitignore.bak")).unwrap(), "secret.db\nnode_modules/\n");
+        assert!(!repo.join(".gitignore.bak").exists());
         assert_eq!(quick_status(&repo, tpl.as_deref()), "MATCHES");
         let _ = fs::remove_dir_all(&root);
     }

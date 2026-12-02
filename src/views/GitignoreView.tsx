@@ -129,7 +129,7 @@ export function GitignoreView({
           </h1>
           <p className="page-subtitle">
             Edit one draft, then write it to any repository with one click. Applying merges:
-            the draft comes first, the repo's own extra rules are kept below it, and the old file is saved as <code>.gitignore.bak</code>.
+            the draft comes first and the repo's own extra rules are kept below it.
           </p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -282,7 +282,7 @@ export function GitignoreView({
                           disabled={!canApply || busy}
                           title={
                             r.gitignore_status === "DIFFERS"
-                              ? "Merge the draft into the existing .gitignore (extra rules kept, backup in .gitignore.bak)"
+                              ? "Merge the draft into the existing .gitignore (extra rules kept)"
                               : "Add the draft as .gitignore"
                           }
                         >
