@@ -153,10 +153,18 @@ export function DnaView({
     });
   }, [projects, filter, query]);
 
-  const missingPaths = useMemo(
-    () => projects.filter((p) => p.status === "MISSING").map((p) => p.repo_path),
+  const pendingPaths = useMemo(
+    () => projects.filter((p) => p.status !== "READY").map((p) => p.repo_path),
     [projects]
   );
+
+  const batchButtonLabel = useMemo(() => {
+    if (batchBusy) return "Syncing...";
+    if (pendingPaths.length === 0) return "Create all (0)";
+    if (counts.MISSING === pendingPaths.length) return `Create all (${pendingPaths.length})`;
+    if (counts.MISSING === 0) return `Update all (${pendingPaths.length})`;
+    return `Create & Update all (${pendingPaths.length})`;
+  }, [batchBusy, pendingPaths.length, counts.MISSING]);
 
   const handleRunCreate = async (repoPath: string, toolNames?: string[]) => {
     setBusyRepos((s) => new Set(s).add(repoPath));
@@ -174,11 +182,11 @@ export function DnaView({
     }
   };
 
-  const handleCreateAllMissing = async () => {
-    if (missingPaths.length === 0) return;
+  const handleSyncAllPending = async () => {
+    if (pendingPaths.length === 0) return;
     setBatchBusy(true);
     try {
-      await onCreateMissing(missingPaths);
+      await onCreateMissing(pendingPaths);
       if (selectedPath) {
         await loadInspect(selectedPath);
       }
@@ -222,14 +230,12 @@ export function DnaView({
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void handleCreateAllMissing()}
-            disabled={missingPaths.length === 0 || batchBusy}
-            title="Create gloriaTools/ for every project that does not have them yet"
+            onClick={() => void handleSyncAllPending()}
+            disabled={pendingPaths.length === 0 || batchBusy}
+            title="Create or update gloriaTools/ for every project that is missing or outdated (custom scripts are preserved)"
           >
             <Dna size={14} className={batchBusy ? "spin" : ""} />
-            <span>
-              {batchBusy ? "Creating..." : `Create for all missing (${missingPaths.length})`}
-            </span>
+            <span>{batchButtonLabel}</span>
           </button>
         </div>
       </div>

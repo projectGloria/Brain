@@ -82,9 +82,13 @@ export function GitignoreView({
     });
   }, [gitRepos, filter, query]);
 
-  const missingPaths = gitRepos
-    .filter((r) => r.gitignore_status === "MISSING")
-    .map((r) => r.repo_path);
+  const syncAllPaths = useMemo(
+    () =>
+      gitRepos
+        .filter((r) => r.gitignore_status === "MISSING" || r.gitignore_status === "DIFFERS")
+        .map((r) => r.repo_path),
+    [gitRepos]
+  );
 
   const canApply = !!template?.exists && !dirty;
 
@@ -140,12 +144,18 @@ export function GitignoreView({
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => runApply(missingPaths)}
-            disabled={!canApply || missingPaths.length === 0 || applying.size > 0}
-            title={!canApply ? "Save the draft first" : "Write the draft to every repo without a .gitignore"}
+            onClick={() => void runApply(syncAllPaths)}
+            disabled={!canApply || syncAllPaths.length === 0 || applying.size > 0}
+            title={
+              !canApply
+                ? "Save the draft first"
+                : "Write or merge the draft into every repo that is missing or differs (extra rules are kept)"
+            }
           >
-            <FilePlus2 size={14} />
-            <span>Apply to all missing ({missingPaths.length})</span>
+            <FilePlus2 size={14} className={applying.size > 0 ? "spin" : ""} />
+            <span>
+              {applying.size > 0 ? "Syncing..." : `Sync all (${syncAllPaths.length})`}
+            </span>
           </button>
         </div>
       </div>

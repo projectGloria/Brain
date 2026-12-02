@@ -616,7 +616,7 @@ export function App() {
       pushToast(
         failCount > 0 ? "warning" : "success",
         `DNA batch complete (${okCount}/${results.length})`,
-        failCount > 0 ? `${failCount} repository(s) failed` : "gloriaTools/ created for all missing projects"
+        failCount > 0 ? `${failCount} repository(s) failed` : "gloriaTools/ synced across all pending projects"
       );
     } catch (err) {
       pushToast("error", "Batch tool creation failed", String(err));

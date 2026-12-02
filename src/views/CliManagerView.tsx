@@ -200,6 +200,46 @@ export function CliManagerView({
   const stateTone = (s: CliState) =>
     s === "INSTALLED" ? "ok" : s === "UPDATE AVAILABLE" ? "drift" : "muted";
 
+  const actionableClis = useMemo(
+    () =>
+      clis.filter((c) => {
+        const st = cliState(c, latest[c.id]);
+        return st === "UPDATE AVAILABLE" || st === "NOT INSTALLED";
+      }),
+    [clis, latest]
+  );
+
+  const anyCliBusy = actionableClis.some((c) => !!busy[c.id]);
+
+  const runAllActionable = () => {
+    if (actionableClis.length === 0) return;
+    if (armed !== "all") {
+      setArmed("all");
+      return;
+    }
+    setArmed(null);
+    for (const cli of actionableClis) {
+      if (busy[cli.id]) continue;
+      const kind: CliJobKind = cli.installed ? "update" : "install";
+      setLogOpen((o) => {
+        const next = { ...o };
+        delete next[cli.id];
+        return next;
+      });
+      onRunAction(cli, kind);
+    }
+  };
+
+  const cliBatchLabel = useMemo(() => {
+    if (armed === "all") return `Click again to run (${actionableClis.length})`;
+    if (actionableClis.length === 0) return "Update all (0)";
+    const allUpdates = actionableClis.every((c) => c.installed);
+    const allInstalls = actionableClis.every((c) => !c.installed);
+    if (allUpdates) return `Update all (${actionableClis.length})`;
+    if (allInstalls) return `Install all (${actionableClis.length})`;
+    return `Install / Update all (${actionableClis.length})`;
+  }, [armed, actionableClis]);
+
   const content = (
     <>
       <div className="page-header">
@@ -227,6 +267,16 @@ export function CliManagerView({
           >
             <RefreshCw size={14} className={loading || checkingLatest ? "spin" : ""} />
             <span>{checkingLatest ? "Checking updates..." : "Recheck"}</span>
+          </button>
+          <button
+            type="button"
+            className={`btn ${armed === "all" ? "btn-danger" : ""}`}
+            onClick={runAllActionable}
+            disabled={actionableClis.length === 0 || anyCliBusy}
+            title="Install missing CLIs and update outdated CLIs"
+          >
+            <Download size={14} />
+            <span>{cliBatchLabel}</span>
           </button>
           <button
             type="button"

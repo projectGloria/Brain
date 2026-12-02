@@ -185,7 +185,7 @@ export function DashboardView({
             <span>
               {syncingAll
                 ? "Syncing..."
-                : `Sync (${syncablePaths.length})`}
+                : `Sync all (${syncablePaths.length})`}
             </span>
           </button>
         </div>
