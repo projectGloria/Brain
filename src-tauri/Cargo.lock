@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "brain"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "dirs 5.0.1",
  "regex",
