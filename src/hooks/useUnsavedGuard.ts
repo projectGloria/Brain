@@ -1,20 +1,74 @@
 import { useEffect } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 /** Editors that currently hold unsaved drafts, keyed by a stable id. */
 const dirtyEditors = new Map<string, string>();
 
+let closeGuardCount = 0;
+let closeUnlisten: (() => void) | null = null;
+let closeRegisterSeq = 0;
+
+function retainCloseGuard() {
+  closeGuardCount++;
+  if (closeGuardCount === 1) {
+    const seq = ++closeRegisterSeq;
+    try {
+      void getCurrentWindow()
+        .onCloseRequested((event) => {
+          if (!confirmDiscard()) {
+            event.preventDefault();
+          } else {
+            dirtyEditors.clear();
+          }
+        })
+        .then((unlisten) => {
+          if (closeGuardCount === 0 || seq !== closeRegisterSeq) {
+            unlisten();
+          } else {
+            closeUnlisten = unlisten;
+          }
+        })
+        .catch(() => {
+          // Ignore when running outside Tauri runtime.
+        });
+    } catch {
+      // Ignore when running outside Tauri runtime.
+    }
+  }
+}
+
+function releaseCloseGuard() {
+  closeGuardCount = Math.max(0, closeGuardCount - 1);
+  if (closeGuardCount === 0) {
+    closeRegisterSeq++;
+    const unlisten = closeUnlisten;
+    closeUnlisten = null;
+    unlisten?.();
+  }
+}
+
 /**
- * Registers an editor's dirty state so tab switches and item switches can ask
- * before throwing the draft away.
+ * Registers an editor's dirty state so tab switches, item switches, and
+ * window close requests can ask before throwing the draft away.
  */
 export function useUnsavedGuard(key: string, dirty: boolean, label: string) {
   useEffect(() => {
-    if (dirty) dirtyEditors.set(key, label);
-    else dirtyEditors.delete(key);
+    if (!dirty) {
+      dirtyEditors.delete(key);
+      return;
+    }
+    dirtyEditors.set(key, label);
+    retainCloseGuard();
     return () => {
       dirtyEditors.delete(key);
+      releaseCloseGuard();
     };
   }, [key, dirty, label]);
+}
+
+/** Clears tracked dirty entries (used after the user confirms closing the window). */
+export function clearDirtyEditors() {
+  dirtyEditors.clear();
 }
 
 /**

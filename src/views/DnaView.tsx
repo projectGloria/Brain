@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckSquare,
   Dna,
@@ -14,29 +14,37 @@ import { HoverTip } from "../components/HoverTip";
 import type {
   DnaApplyResult,
   DnaProjectInspect,
+  DnaProjectStatus,
   DnaProjectSummary,
+  DnaToolStatus,
   ToastItem,
 } from "../types";
 
-const DNA_STATUS_HELP: Record<string, string> = {
+const DNA_STATUS_HELP: Record<DnaProjectStatus, string> = {
   READY: "All expected gloriaTools/*.bat scripts exist and match Brain's latest templates.",
   OUTDATED: "One or more gloriaTools/*.bat scripts differ from Brain's latest templates.",
   PARTIAL: "Some gloriaTools/*.bat scripts exist, but others are missing.",
   MISSING: "No gloriaTools/ scripts have been generated for this repo yet.",
 };
 
-const TOOL_STATUS_HELP: Record<string, string> = {
+const TOOL_STATUS_HELP: Record<DnaToolStatus, string> = {
   IN_SYNC: "Script on disk matches Brain's generated template.",
   OUTDATED: "Script on disk differs from Brain's updated template.",
+  MODIFIED: "Managed script has local modifications on disk — review before overwriting.",
   NEW: "Script does not exist yet and will be created.",
   CUSTOM: "Custom script not managed by Brain — preserved and never overwritten.",
 };
+
+export interface DnaCreateOutcome {
+  result: DnaApplyResult;
+  inspect: DnaProjectInspect | null;
+}
 
 interface DnaViewProps {
   projects: DnaProjectSummary[];
   loading: boolean;
   onRescan: () => void;
-  onCreateTools: (repoPath: string, toolNames?: string[]) => Promise<DnaApplyResult | null>;
+  onCreateTools: (repoPath: string, toolNames?: string[]) => Promise<DnaCreateOutcome | null>;
   onCreateMissing: (repoPaths: string[]) => Promise<void>;
   onOpenFolder: (path: string) => void;
   onToast: (tone: ToastItem["tone"], title: string, detail?: string) => void;
@@ -44,7 +52,7 @@ interface DnaViewProps {
 
 type Filter = "all" | "MISSING" | "OUTDATED" | "READY";
 
-const statusTone = (status: string) =>
+const statusTone = (status: DnaProjectStatus) =>
   status === "READY"
     ? "ok"
     : status === "OUTDATED" || status === "PARTIAL"
@@ -53,10 +61,10 @@ const statusTone = (status: string) =>
     ? "drift"
     : "muted";
 
-const toolTone = (status: string) =>
+const toolTone = (status: DnaToolStatus) =>
   status === "IN_SYNC"
     ? "ok"
-    : status === "OUTDATED"
+    : status === "OUTDATED" || status === "MODIFIED"
     ? "warn"
     : status === "NEW"
     ? "drift"
@@ -88,32 +96,41 @@ export function DnaView({
     }
   }, [projects, selectedPath]);
 
+  const selectedPathRef = useRef<string | null>(selectedPath);
+  selectedPathRef.current = selectedPath;
   const inspectSeqRef = useRef(0);
 
-  const loadInspect = async (repoPath: string) => {
-    const seq = ++inspectSeqRef.current;
-    setInspectLoading(true);
-    try {
-      const data = await api.dnaInspectRepo(repoPath);
-      if (seq !== inspectSeqRef.current) return;
-      setInspectData(data);
-      const selectable = data.tools.filter((t) => t.status !== "CUSTOM").map((t) => t.file_name);
-      setCheckedTools(new Set(selectable));
-      setActiveToolName((prev) =>
-        prev && data.tools.some((t) => t.file_name === prev)
-          ? prev
-          : data.tools[0]?.file_name ?? null
-      );
-    } catch (err) {
-      if (seq !== inspectSeqRef.current) return;
-      setInspectData(null);
-      onToast("error", "Could not inspect repository", String(err));
-    } finally {
-      if (seq === inspectSeqRef.current) {
-        setInspectLoading(false);
+  const applyInspectData = useCallback((data: DnaProjectInspect) => {
+    setInspectData(data);
+    const selectable = data.tools.filter((t) => t.status !== "CUSTOM").map((t) => t.file_name);
+    setCheckedTools(new Set(selectable));
+    setActiveToolName((prev) =>
+      prev && data.tools.some((t) => t.file_name === prev)
+        ? prev
+        : data.tools[0]?.file_name ?? null
+    );
+  }, []);
+
+  const loadInspect = useCallback(
+    async (repoPath: string) => {
+      const seq = ++inspectSeqRef.current;
+      setInspectLoading(true);
+      try {
+        const data = await api.dnaInspectRepo(repoPath);
+        if (seq !== inspectSeqRef.current) return;
+        applyInspectData(data);
+      } catch (err) {
+        if (seq !== inspectSeqRef.current) return;
+        setInspectData(null);
+        onToast("error", "Could not inspect repository", String(err));
+      } finally {
+        if (seq === inspectSeqRef.current) {
+          setInspectLoading(false);
+        }
       }
-    }
-  };
+    },
+    [applyInspectData, onToast]
+  );
 
   useEffect(() => {
     if (selectedPath) {
@@ -121,7 +138,7 @@ export function DnaView({
     } else {
       setInspectData(null);
     }
-  }, [selectedPath]);
+  }, [selectedPath, loadInspect]);
 
   const counts = useMemo(() => {
     const c = { MISSING: 0, OUTDATED: 0, READY: 0 };
@@ -169,9 +186,15 @@ export function DnaView({
   const handleRunCreate = async (repoPath: string, toolNames?: string[]) => {
     setBusyRepos((s) => new Set(s).add(repoPath));
     try {
-      const res = await onCreateTools(repoPath, toolNames);
-      if (res?.ok && selectedPath === repoPath) {
-        await loadInspect(repoPath);
+      const outcome = await onCreateTools(repoPath, toolNames);
+      if (outcome?.result.ok && selectedPathRef.current === repoPath) {
+        if (outcome.inspect) {
+          inspectSeqRef.current++;
+          setInspectLoading(false);
+          applyInspectData(outcome.inspect);
+        } else {
+          await loadInspect(repoPath);
+        }
       }
     } finally {
       setBusyRepos((s) => {
@@ -187,8 +210,8 @@ export function DnaView({
     setBatchBusy(true);
     try {
       await onCreateMissing(pendingPaths);
-      if (selectedPath) {
-        await loadInspect(selectedPath);
+      if (selectedPathRef.current) {
+        await loadInspect(selectedPathRef.current);
       }
     } finally {
       setBatchBusy(false);
@@ -258,7 +281,7 @@ export function DnaView({
             </div>
           </div>
 
-          <div className="pill-group" role="tablist" aria-label="DNA status filter" style={{ marginBottom: 10 }}>
+          <div className="pill-group" role="group" aria-label="DNA status filter" style={{ marginBottom: 10 }}>
             {(
               [
                 ["all", `All (${projects.length})`],
@@ -270,8 +293,7 @@ export function DnaView({
               <button
                 key={id}
                 type="button"
-                role="tab"
-                aria-selected={filter === id}
+                aria-pressed={filter === id}
                 className={`filter-pill ${filter === id ? "active" : ""}`}
                 onClick={() => setFilter(id)}
               >
@@ -297,20 +319,24 @@ export function DnaView({
                   <div
                     key={p.repo_path}
                     className={`dna-project-row ${isSelected ? "selected" : ""}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setSelectedPath(p.repo_path)}
-                    onKeyDown={(e) => {
-                      if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-                        e.preventDefault();
-                        setSelectedPath(p.repo_path);
-                      }
-                    }}
                   >
-                    <div style={{ minWidth: 0 }}>
+                    <div
+                      className="dna-row-info"
+                      onClick={() => setSelectedPath(p.repo_path)}
+                    >
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span className="repo-name">{p.repo}</span>
-                        <HoverTip text={DNA_STATUS_HELP[p.status] ?? p.status}>
+                        <button
+                          type="button"
+                          className="dna-row-title-btn"
+                          aria-pressed={isSelected}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedPath(p.repo_path);
+                          }}
+                        >
+                          {p.repo}
+                        </button>
+                        <HoverTip text={DNA_STATUS_HELP[p.status]}>
                           <span className={`status-badge ${statusTone(p.status)}`}>{p.status}</span>
                         </HoverTip>
                         <span className="mini-tag">
@@ -318,7 +344,11 @@ export function DnaView({
                         </span>
                         {p.default_port && <span className="mini-tag">:{p.default_port}</span>}
                       </div>
-                      <div className="repo-path selectable" title={p.repo_path}>
+                      <div
+                        className="repo-path selectable"
+                        title={p.repo_path}
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         {p.repo_path}
                       </div>
                       <div className="dna-stack-row">
@@ -330,10 +360,7 @@ export function DnaView({
                       </div>
                     </div>
 
-                    <div
-                      style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
+                    <div className="dna-row-actions">
                       <button
                         type="button"
                         className={`btn btn-sm ${p.status !== "READY" ? "btn-primary" : ""}`}
@@ -349,6 +376,7 @@ export function DnaView({
                         className="btn btn-sm"
                         onClick={() => setSelectedPath(p.repo_path)}
                         title="Inspect detected stack and preview scripts"
+                        aria-label={`Inspect ${p.repo}`}
                       >
                         <Eye size={12} />
                       </button>
@@ -413,36 +441,36 @@ export function DnaView({
                     <div
                       key={t.file_name}
                       className={`dna-tool-chip ${isActive ? "active" : ""}`}
-                      tabIndex={0}
-                      onClick={() => setActiveToolName(t.file_name)}
-                      onKeyDown={(e) => {
-                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-                          e.preventDefault();
-                          setActiveToolName(t.file_name);
-                        }
-                      }}
                     >
                       {!isCustom && (
                         <button
                           type="button"
                           className="dna-check-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleToolCheck(t.file_name);
-                          }}
+                          onClick={() => toggleToolCheck(t.file_name)}
                           aria-label={`Toggle ${t.file_name}`}
+                          aria-pressed={checked}
                         >
                           {checked ? <CheckSquare size={13} /> : <Square size={13} />}
                         </button>
                       )}
-                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
-                        {t.file_name}
-                      </span>
-                      <HoverTip text={TOOL_STATUS_HELP[t.status] ?? t.status}>
-                        <span className={`status-badge ${toolTone(t.status)}`} style={{ fontSize: 9.5, padding: "1px 5px" }}>
-                          {t.status}
+                      <button
+                        type="button"
+                        className="dna-chip-select-btn"
+                        aria-pressed={isActive}
+                        onClick={() => setActiveToolName(t.file_name)}
+                      >
+                        <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
+                          {t.file_name}
                         </span>
-                      </HoverTip>
+                        <HoverTip text={TOOL_STATUS_HELP[t.status]}>
+                          <span
+                            className={`status-badge ${toolTone(t.status)}`}
+                            style={{ fontSize: 9.5, padding: "1px 5px" }}
+                          >
+                            {t.status}
+                          </span>
+                        </HoverTip>
+                      </button>
                     </div>
                   );
                 })}
@@ -454,6 +482,9 @@ export function DnaView({
                     <span>{activeTool.description}</span>
                     {activeTool.status === "CUSTOM" && (
                       <span className="mini-tag">Preserved (never overwritten)</span>
+                    )}
+                    {activeTool.status === "MODIFIED" && (
+                      <span className="mini-tag drift-file">Locally modified on disk</span>
                     )}
                   </div>
                   <div className="dna-code-preview selectable">

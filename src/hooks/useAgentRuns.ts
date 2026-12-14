@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
+import { repoName } from "../utils";
 import type {
   AgentExitEvent,
   AgentLogLine,
@@ -30,8 +31,6 @@ export interface StartRunOptions {
 
 type Toast = (tone: ToastItem["tone"], title: string, detail?: string) => void;
 
-const repoName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
-
 /**
  * Agent runs live in App (not in the view) so a running agent keeps streaming
  * while the user is on another tab.
@@ -44,6 +43,7 @@ export function useAgentRuns(onToast: Toast) {
   const [checkingAuth, setCheckingAuth] = useState<Record<string, boolean>>({});
 
   const runToKey = useRef(new Map<string, string>());
+  const inFlightKeys = useRef(new Set<string>());
   const pending = useRef(new Map<string, AgentLogLine[]>());
   const flushTimer = useRef<number | null>(null);
   const lineId = useRef(1);
@@ -66,7 +66,10 @@ export function useAgentRuns(onToast: Toast) {
   };
 
   const flush = useCallback(() => {
-    flushTimer.current = null;
+    if (flushTimer.current !== null) {
+      window.clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
     if (pending.current.size === 0) return;
     const batch = pending.current;
     pending.current = new Map();
@@ -122,27 +125,36 @@ export function useAgentRuns(onToast: Toast) {
   useEffect(() => {
     let disposed = false;
     const unlisten: Array<() => void> = [];
-    const keep = (p: Promise<() => void>) =>
-      p.then((u) => (disposed ? u() : unlisten.push(u))).catch(() => {});
+    const keep = (eventName: string, p: Promise<() => void>) =>
+      p
+        .then((u) => (disposed ? u() : unlisten.push(u)))
+        .catch((err) => {
+          if (disposed) return;
+          console.error(`Failed to subscribe to ${eventName}:`, err);
+          toastRef.current("error", `Could not subscribe to ${eventName}`, String(err));
+        });
 
     keep(
+      "agent-run-output",
       listen<AgentOutputEvent>("agent-run-output", ({ payload }) => {
         const key = runToKey.current.get(payload.run_id);
         if (key) queueLine(key, payload.stream, payload.text);
       })
     );
     keep(
+      "agent-run-session",
       listen<AgentSessionEvent>("agent-run-session", ({ payload }) => {
         const key = runToKey.current.get(payload.run_id);
         if (key) patch(key, (s) => ({ ...s, session_id: payload.session_id }));
       })
     );
     keep(
+      "agent-run-exit",
       listen<AgentExitEvent>("agent-run-exit", ({ payload }) => {
         const key = runToKey.current.get(payload.run_id);
         if (!key) return;
         runToKey.current.delete(payload.run_id);
-        flush();
+        inFlightKeys.current.delete(key);
         const status = payload.cancelled
           ? "stopped"
           : payload.exit_code === 0 && !payload.error
@@ -154,6 +166,7 @@ export function useAgentRuns(onToast: Toast) {
           "info",
           status === "stopped" ? "■ stopped" : `■ exited with code ${payload.exit_code ?? "?"}`
         );
+        flush();
         patch(key, (s) => ({
           ...s,
           status,
@@ -219,13 +232,15 @@ export function useAgentRuns(onToast: Toast) {
         return true;
       } catch (err) {
         runToKey.current.delete(runId);
+        inFlightKeys.current.delete(key);
         queueLine(key, "err", String(err));
+        flush();
         patch(key, (x) => ({ ...x, status: "failed", run_id: null, ended_at: Date.now() }));
         toastRef.current("error", `Could not start ${s.cli_name}`, String(err));
         return false;
       }
     },
-    [patch, queueLine]
+    [flush, patch, queueLine]
   );
 
   const start = useCallback(
@@ -251,9 +266,8 @@ export function useAgentRuns(onToast: Toast) {
         lines: [],
         dropped: 0,
       };
-      const next = [session, ...sessionsRef.current];
-      sessionsRef.current = next;
-      setSessions(next);
+      inFlightKeys.current.add(key);
+      setSessions((prev) => [session, ...prev]);
       await launch(key, o.prompt, null, session);
       return key;
     },
@@ -263,8 +277,10 @@ export function useAgentRuns(onToast: Toast) {
   /** Sends a follow-up turn (for example "apply") into the same conversation. */
   const reply = useCallback(
     async (key: string, prompt: string, permission?: AgentPermission) => {
+      if (inFlightKeys.current.has(key)) return false;
       const s = sessionsRef.current.find((x) => x.key === key);
       if (!s || s.status === "running") return false;
+      inFlightKeys.current.add(key);
       const next = permission ? { ...s, permission } : s;
       if (permission) patch(key, (x) => ({ ...x, permission }));
       return launch(key, prompt, s.session_id ?? "last", next);
@@ -304,23 +320,43 @@ export function useAgentRuns(onToast: Toast) {
     }
   }, []);
 
-  const runningCount = sessions.filter((s) => s.status === "running").length;
+  const runningCount = useMemo(
+    () => sessions.filter((s) => s.status === "running").length,
+    [sessions]
+  );
 
-  return {
-    sessions,
-    runningCount,
-    catalogs,
-    loadingModels,
-    loadModels,
-    auth,
-    checkingAuth,
-    checkAuth,
-    signIn,
-    start,
-    reply,
-    stop,
-    remove,
-  };
+  return useMemo(
+    () => ({
+      sessions,
+      runningCount,
+      catalogs,
+      loadingModels,
+      loadModels,
+      auth,
+      checkingAuth,
+      checkAuth,
+      signIn,
+      start,
+      reply,
+      stop,
+      remove,
+    }),
+    [
+      sessions,
+      runningCount,
+      catalogs,
+      loadingModels,
+      loadModels,
+      auth,
+      checkingAuth,
+      checkAuth,
+      signIn,
+      start,
+      reply,
+      stop,
+      remove,
+    ]
+  );
 }
 
 export type AgentRuns = ReturnType<typeof useAgentRuns>;

@@ -25,10 +25,10 @@ interface ReleaseModalProps {
   onToast?: (tone: ToastItem["tone"], title: string, detail?: string) => void;
 }
 
-const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+const SEMVER_RE = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
 function normalizeVer(raw: string): string {
-  return raw.trim().replace(/^[vV]+/, "").trim();
+  return raw.trim().replace(/^[vV]/, "").trim();
 }
 
 function stepIcon(status: ReleaseStepStatus) {
@@ -47,6 +47,7 @@ export function ReleaseModal({
   onToast,
 }: ReleaseModalProps) {
   const job = runs.jobsByRepo[repoPath] ?? null;
+  const hasJob = Boolean(job);
 
   const [preflight, setPreflight] = useState<ReleasePreflight | null>(null);
   const [preflightLoading, setPreflightLoading] = useState(false);
@@ -64,11 +65,16 @@ export function ReleaseModal({
   const stick = useRef(true);
   const notifiedSuccessRef = useRef<string | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const activeRepoRef = useRef(repoPath);
+  activeRepoRef.current = repoPath;
 
   useModalFocusTrap(modalRef, onClose);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
       }
@@ -76,7 +82,18 @@ export function ReleaseModal({
   }, []);
 
   useEffect(() => {
-    if (job) return;
+    setVersionInput("");
+    setNoteInput("");
+    setRunLocalCheck(false);
+    setPreflight(null);
+    setPreflightError(null);
+    setCopiedError(false);
+    setBootstrapping(false);
+    stick.current = true;
+  }, [repoPath]);
+
+  useEffect(() => {
+    if (hasJob) return;
     let cancelled = false;
     setPreflightLoading(true);
     setPreflightError(null);
@@ -96,21 +113,13 @@ export function ReleaseModal({
     return () => {
       cancelled = true;
     };
-  }, [repoPath, job]);
+  }, [repoPath, hasJob]);
 
   useEffect(() => {
-    if (!job && !preflightLoading) {
+    if (!hasJob && !preflightLoading) {
       inputRef.current?.focus();
     }
-  }, [job, preflightLoading]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [hasJob, preflightLoading]);
 
   useLayoutEffect(() => {
     const el = logRef.current;
@@ -168,26 +177,40 @@ export function ReleaseModal({
   };
 
   const handleRetryOrFix = async () => {
-    if (!job || job.status !== "failed") return;
-    const action = job.diagnosis?.fix_action;
-    const preFix = action && action !== "retry" ? action : null;
-    await runs.start(repoPath, job.new_version, job.old_version, {
-      retrySameVersion: true,
-      preFix,
-    });
+    if (!job || job.status !== "failed" || submitting) return;
+    setSubmitting(true);
+    try {
+      const action = job.diagnosis?.fix_action;
+      const preFix = action && action !== "retry" ? action : null;
+      await runs.start(repoPath, job.new_version, job.old_version, {
+        retrySameVersion: true,
+        note: job.note ?? undefined,
+        runLocalCheck: job.run_local_check,
+        preFix,
+      });
+    } finally {
+      if (mountedRef.current) setSubmitting(false);
+    }
   };
 
   const handleBootstrap = async () => {
+    if (bootstrapping || submitting) return;
+    const targetRepo = repoPath;
     setBootstrapping(true);
     setPreflightError(null);
     try {
-      await api.releaseBootstrap(repoPath);
-      const next = await api.releasePreflight(repoPath);
+      await api.releaseBootstrap(targetRepo);
+      if (!mountedRef.current || activeRepoRef.current !== targetRepo) return;
+      const next = await api.releasePreflight(targetRepo);
+      if (!mountedRef.current || activeRepoRef.current !== targetRepo) return;
       setPreflight(next);
     } catch (err) {
+      if (!mountedRef.current || activeRepoRef.current !== targetRepo) return;
       setPreflightError(String(err));
     } finally {
-      setBootstrapping(false);
+      if (mountedRef.current && activeRepoRef.current === targetRepo) {
+        setBootstrapping(false);
+      }
     }
   };
 
@@ -203,13 +226,16 @@ export function ReleaseModal({
     navigator.clipboard
       .writeText(text)
       .then(() => {
+        if (!mountedRef.current) return;
         setCopiedError(true);
         if (copiedTimerRef.current !== null) {
           window.clearTimeout(copiedTimerRef.current);
         }
         copiedTimerRef.current = window.setTimeout(() => setCopiedError(false), 1800);
       })
-      .catch(() => {});
+      .catch(() => {
+        onToast?.("warning", "Clipboard unavailable", text);
+      });
   };
 
   const openExternal = (url: string) => {
@@ -349,7 +375,7 @@ export function ReleaseModal({
                       type="button"
                       className="btn btn-sm"
                       onClick={() => void handleBootstrap()}
-                      disabled={bootstrapping || submitting}
+                      disabled={bootstrapping || submitting || preflight.blockers.length > 0}
                     >
                       {bootstrapping ? "Setting up..." : "Set up now"}
                     </button>
@@ -582,10 +608,15 @@ export function ReleaseModal({
                       <button
                         type="button"
                         className="btn btn-primary"
+                        disabled={submitting}
                         onClick={() => void handleRetryOrFix()}
                       >
                         <RotateCcw size={12} />
-                        <span>{job.diagnosis.fix_label ?? `Retry v${job.new_version}`}</span>
+                        <span>
+                          {submitting
+                            ? "Starting..."
+                            : job.diagnosis.fix_label ?? `Retry v${job.new_version}`}
+                        </span>
                       </button>
                     )}
                     <button

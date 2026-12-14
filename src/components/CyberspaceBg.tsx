@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 
 interface NodePoint {
   x: number;
@@ -18,7 +18,7 @@ interface PacketPulse {
   bright: boolean;
 }
 
-export function CyberspaceBg() {
+export const CyberspaceBg = memo(function CyberspaceBg() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -34,6 +34,24 @@ export function CyberspaceBg() {
     let height = window.innerHeight;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
     let cachedHorizonGrad: CanvasGradient | null = null;
+    let cachedHorizonGlow: CanvasGradient | null = null;
+    let cachedGlowCenterX = -1;
+
+    const buildHorizonGlow = (centerX: number): CanvasGradient => {
+      const horizonY = height * 0.54;
+      const g = ctx.createRadialGradient(
+        centerX,
+        horizonY,
+        20,
+        width * 0.5,
+        horizonY,
+        Math.max(width, height) * 0.62
+      );
+      g.addColorStop(0, "rgba(255, 255, 255, 0.075)");
+      g.addColorStop(0.42, "rgba(255, 255, 255, 0.028)");
+      g.addColorStop(1, "rgba(0, 0, 0, 0)");
+      return g;
+    };
 
     // Pre-bake radial node halo once to avoid 42 createRadialGradient allocations per frame.
     const haloSprite = document.createElement("canvas");
@@ -68,6 +86,8 @@ export function CyberspaceBg() {
       g.addColorStop(0.75, "rgba(255, 255, 255, 0.2)");
       g.addColorStop(1, "rgba(255, 255, 255, 0)");
       cachedHorizonGrad = g;
+      cachedGlowCenterX = width * 0.5;
+      cachedHorizonGlow = buildHorizonGlow(cachedGlowCenterX);
     };
 
     const handleMouseMove = (e: MouseEvent) => {
@@ -109,18 +129,13 @@ export function CyberspaceBg() {
 
       // Subtle monochrome atmospheric horizon glow over pure black
       const horizonY = height * 0.54;
-      const horizonGlow = ctx.createRadialGradient(
-        width * 0.5 + (mouse.active ? (mouse.x - width * 0.5) * 0.06 : 0),
-        horizonY,
-        20,
-        width * 0.5,
-        horizonY,
-        Math.max(width, height) * 0.62
-      );
-      horizonGlow.addColorStop(0, "rgba(255, 255, 255, 0.075)");
-      horizonGlow.addColorStop(0.42, "rgba(255, 255, 255, 0.028)");
-      horizonGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = horizonGlow;
+      const glowCenterX =
+        width * 0.5 + (mouse.active ? (mouse.x - width * 0.5) * 0.06 : 0);
+      if (!cachedHorizonGlow || Math.abs(glowCenterX - cachedGlowCenterX) > 0.5) {
+        cachedGlowCenterX = glowCenterX;
+        cachedHorizonGlow = buildHorizonGlow(glowCenterX);
+      }
+      ctx.fillStyle = cachedHorizonGlow;
       ctx.fillRect(0, 0, width, height);
 
       // 3D Perspective Cyberspace Grid (lower half)
@@ -142,21 +157,29 @@ export function CyberspaceBg() {
       ctx.lineTo(width, gridTop);
       ctx.stroke();
 
-      // Perspective vertical rays
+      // Perspective vertical rays (batched into 2 draw calls: minor + major)
       const rayCount = 22;
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.065)";
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
       for (let i = -rayCount; i <= rayCount; i++) {
+        if (i % 4 === 0) continue;
         const spread = i / rayCount;
-        const bottomX = vanishX + spread * width * 1.45;
-        const isMajorRay = i % 4 === 0;
-        ctx.strokeStyle = isMajorRay
-          ? "rgba(255, 255, 255, 0.13)"
-          : "rgba(255, 255, 255, 0.065)";
-        ctx.lineWidth = isMajorRay ? 1.1 : 0.8;
-        ctx.beginPath();
         ctx.moveTo(vanishX + spread * 48, gridTop);
-        ctx.lineTo(bottomX, gridBottom);
-        ctx.stroke();
+        ctx.lineTo(vanishX + spread * width * 1.45, gridBottom);
       }
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.13)";
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      for (let i = -rayCount; i <= rayCount; i++) {
+        if (i % 4 !== 0) continue;
+        const spread = i / rayCount;
+        ctx.moveTo(vanishX + spread * 48, gridTop);
+        ctx.lineTo(vanishX + spread * width * 1.45, gridBottom);
+      }
+      ctx.stroke();
 
       // Scrolling horizontal depth lines (exponential perspective spacing)
       const hSlices = 14;
@@ -178,7 +201,11 @@ export function CyberspaceBg() {
 
       // Neural Constellation Network
       const linkDist = 175;
+      const linkDistSq = linkDist * linkDist;
+      const tetherDist = 165;
+      const tetherDistSq = tetherDist * tetherDist;
       const mouseRadius = 150;
+      const mouseRadiusSq = mouseRadius * mouseRadius;
 
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
@@ -191,7 +218,7 @@ export function CyberspaceBg() {
             const dx = n.x - mouse.x;
             const dy = n.y - mouse.y;
             const distSq = dx * dx + dy * dy;
-            if (distSq > 4 && distSq < mouseRadius * mouseRadius) {
+            if (distSq > 4 && distSq < mouseRadiusSq) {
               const dist = Math.sqrt(distSq);
               const force = ((mouseRadius - dist) / mouseRadius) * 0.18 * dt;
               n.x += (dx / dist) * force * 2.2;
@@ -206,21 +233,22 @@ export function CyberspaceBg() {
         }
       }
 
-      // Draw proximity filaments
+      // Draw proximity filaments (squared-distance reject avoids sqrt for distant pairs)
+      ctx.lineWidth = 0.85;
       for (let i = 0; i < nodes.length; i++) {
         const a = nodes[i];
         for (let j = i + 1; j < nodes.length; j++) {
           const b = nodes[j];
           const dx = b.x - a.x;
           const dy = b.y - a.y;
-          const dist = Math.hypot(dx, dy);
-          if (dist < linkDist) {
+          const distSq = dx * dx + dy * dy;
+          if (distSq < linkDistSq) {
+            const dist = Math.sqrt(distSq);
             const strength = 1 - dist / linkDist;
             const isBright = a.bright || b.bright;
             ctx.strokeStyle = isBright
               ? `rgba(255, 255, 255, ${strength * 0.22})`
               : `rgba(212, 212, 216, ${strength * 0.14})`;
-            ctx.lineWidth = 0.85;
             ctx.beginPath();
             ctx.moveTo(a.x, a.y);
             ctx.lineTo(b.x, b.y);
@@ -246,13 +274,15 @@ export function CyberspaceBg() {
 
       // Draw pointer neural tether lines near cursor
       if (mouse.active) {
+        ctx.lineWidth = 0.9;
         for (let i = 0; i < nodes.length; i++) {
           const n = nodes[i];
-          const dist = Math.hypot(n.x - mouse.x, n.y - mouse.y);
-          if (dist < 165) {
-            const strength = 1 - dist / 165;
+          const dx = n.x - mouse.x;
+          const dy = n.y - mouse.y;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < tetherDistSq) {
+            const strength = 1 - Math.sqrt(distSq) / tetherDist;
             ctx.strokeStyle = `rgba(255, 255, 255, ${strength * 0.26})`;
-            ctx.lineWidth = 0.9;
             ctx.beginPath();
             ctx.moveTo(mouse.x, mouse.y);
             ctx.lineTo(n.x, n.y);
@@ -287,7 +317,6 @@ export function CyberspaceBg() {
         const n = nodes[i];
         const pulse = 0.65 + 0.35 * Math.sin(n.phase);
         const haloRadius = n.radius * 4.2;
-        ctx.save();
         ctx.globalAlpha = (n.bright ? 0.58 : 0.42) * pulse;
         ctx.drawImage(
           haloSprite,
@@ -296,7 +325,7 @@ export function CyberspaceBg() {
           haloRadius * 2,
           haloRadius * 2
         );
-        ctx.restore();
+        ctx.globalAlpha = 1;
 
         ctx.fillStyle = n.bright
           ? "rgba(255, 255, 255, 0.95)"
@@ -363,4 +392,4 @@ export function CyberspaceBg() {
       <div className="cyberspace-vignette" />
     </div>
   );
-}
+});

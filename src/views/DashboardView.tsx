@@ -14,7 +14,7 @@ import {
   FilePlus2,
 } from "lucide-react";
 import { HoverTip } from "../components/HoverTip";
-import type { RepoStatus, ToastItem } from "../types";
+import type { GitignoreApplyResult, RepoStatus, RepoSyncStatus, ToastItem } from "../types";
 
 const INIT_COMMAND = "/gloria-init-brain";
 
@@ -45,7 +45,7 @@ interface DashboardViewProps {
   onRecheck: (repoPath: string) => void;
   onSyncRepo: (repoPath: string) => void;
   onSyncAllDrifted: (repoPaths: string[]) => void;
-  onAddGitignore: (repoPath: string) => Promise<unknown>;
+  onAddGitignore: (repoPath: string) => Promise<GitignoreApplyResult[]>;
   onOpenFolder: (path: string) => void;
   /** Opens Agent Runs with this repo and gloria-init-brain preselected. */
   onRunInit: (repoPath: string) => void;
@@ -53,6 +53,21 @@ interface DashboardViewProps {
 }
 
 type StatusFilter = "all" | "drifted" | "ok" | "missing";
+
+function badgeClass(status: RepoSyncStatus): string {
+  if (status === "UP TO DATE") return "ok";
+  if (status === "BRAIN DRIFT") return "drift";
+  if (status === "REPO DRIFT") return "warn";
+  if (status === "OVER BUDGET" || status === "ERROR") return "error";
+  return "muted";
+}
+
+function StatusIcon({ status }: { status: RepoSyncStatus }) {
+  if (status === "UP TO DATE") return <CheckCircle2 size={12} />;
+  if (status === "OVER BUDGET" || status === "ERROR") return <XCircle size={12} />;
+  if (status === "NO AGENTS.MD" || status === "NO MARKER") return <FileWarning size={12} />;
+  return <AlertTriangle size={12} />;
+}
 
 export function DashboardView({
   repos,
@@ -135,22 +150,6 @@ export function DashboardView({
     });
   }, [repos, query, filter]);
 
-  const badgeClass = (status: string) => {
-    if (status === "UP TO DATE") return "ok";
-    if (status === "BRAIN DRIFT") return "drift";
-    if (status === "REPO DRIFT") return "warn";
-    if (status === "OVER BUDGET" || status === "ERROR") return "error";
-    return "muted";
-  };
-
-  const StatusIcon = ({ status }: { status: string }) => {
-    if (status === "UP TO DATE") return <CheckCircle2 size={12} />;
-    if (status === "OVER BUDGET" || status === "ERROR") return <XCircle size={12} />;
-    if (status === "NO AGENTS.MD" || status === "NO MARKER")
-      return <FileWarning size={12} />;
-    return <AlertTriangle size={12} />;
-  };
-
   return (
     <div className="view-scroll">
       <div className="page-header">
@@ -196,25 +195,25 @@ export function DashboardView({
           <span className="kpi-label">Total Repos</span>
           <span className="kpi-value">{stats.total}</span>
         </div>
-        <HoverTip text="Repos whose AGENTS.md and .brain/ match the current master fingerprint.">
+        <HoverTip block text="Repos whose AGENTS.md and .brain/ match the current master fingerprint.">
           <div className="kpi-card">
             <span className="kpi-label">Up to Date</span>
             <span className="kpi-value green">{stats.upToDate}</span>
           </div>
         </HoverTip>
-        <HoverTip text={STATUS_EXPLANATIONS["BRAIN DRIFT"]}>
+        <HoverTip block text={STATUS_EXPLANATIONS["BRAIN DRIFT"]}>
           <div className="kpi-card">
             <span className="kpi-label">Brain Drift</span>
             <span className="kpi-value accent">{stats.brainDrift}</span>
           </div>
         </HoverTip>
-        <HoverTip text={STATUS_EXPLANATIONS["REPO DRIFT"]}>
+        <HoverTip block text={STATUS_EXPLANATIONS["REPO DRIFT"]}>
           <div className="kpi-card">
             <span className="kpi-label">Repo Drift</span>
             <span className="kpi-value amber">{stats.repoDrift}</span>
           </div>
         </HoverTip>
-        <HoverTip text="Every repo that is not up to date, excluding repos without AGENTS.md.">
+        <HoverTip block text="Every repo that is not up to date, excluding repos without AGENTS.md.">
           <div className="kpi-card">
             <span className="kpi-label">Needs Attention</span>
             <span className="kpi-value red">{stats.attention}</span>
@@ -236,7 +235,7 @@ export function DashboardView({
             />
           </div>
 
-          <div className="pill-group" role="tablist" aria-label="Status filter">
+          <div className="pill-group" role="group" aria-label="Status filter">
             {(
               [
                 ["all", "All"],
@@ -248,8 +247,7 @@ export function DashboardView({
               <button
                 key={id}
                 type="button"
-                role="tab"
-                aria-selected={filter === id}
+                aria-pressed={filter === id}
                 className={`filter-pill ${filter === id ? "active" : ""}`}
                 onClick={() => setFilter(id)}
               >

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -34,7 +35,7 @@ interface SidebarProps {
   onRemoveLegacy: () => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   activeTab,
   onSelectTab,
   driftCount,
@@ -255,4 +256,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

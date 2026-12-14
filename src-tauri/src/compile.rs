@@ -35,6 +35,31 @@ pub enum RuleMode {
     Reference,
 }
 
+impl RuleMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RuleMode::Inline => "inline",
+            RuleMode::Reference => "reference",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedFrontmatter {
+    pub apply_when: Vec<String>,
+    pub mode: RuleMode,
+    pub trigger: Option<String>,
+    pub body: String,
+}
+
+pub(crate) fn strip_md_ext(name: &str) -> &str {
+    if name.to_ascii_lowercase().ends_with(".md") {
+        &name[..name.len() - 3]
+    } else {
+        name
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuleFile {
     pub name: String,
@@ -67,6 +92,95 @@ fn read_lossy(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn cargo_has_dep(path: &Path, names: &[&str]) -> bool {
+    let raw = read_lossy(path);
+    if raw.is_empty() {
+        return false;
+    }
+    let Ok(val) = toml::from_str::<toml::Value>(raw.trim_start_matches('\u{FEFF}')) else {
+        return false;
+    };
+    let Some(root) = val.as_table() else {
+        return false;
+    };
+    let has_in_table = |tbl: &toml::Table| {
+        tbl.keys()
+            .any(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n)))
+    };
+    if let Some(toml::Value::Table(deps)) = root.get("dependencies") {
+        if has_in_table(deps) {
+            return true;
+        }
+    }
+    if let Some(toml::Value::Table(targets)) = root.get("target") {
+        for target_val in targets.values() {
+            if let Some(toml::Value::Table(deps)) = target_val.get("dependencies") {
+                if has_in_table(deps) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn gradle_is_android(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let raw = read_lossy(path);
+    raw.contains("com.android.application")
+        || raw.contains("com.android.library")
+        || raw.contains("android {")
+}
+
+/// Read-only resolution of `.git/config` supporting standard repos, worktrees (`commondir`),
+/// and submodules (`gitdir:`).
+fn read_git_config(repo: &Path) -> String {
+    let git_entry = repo.join(".git");
+    if git_entry.is_dir() {
+        return read_lossy(&git_entry.join("config"));
+    }
+    if !git_entry.is_file() {
+        return String::new();
+    }
+    let content = read_lossy(&git_entry);
+    let Some(first_line) = content.lines().find(|l| !l.trim().is_empty()) else {
+        return String::new();
+    };
+    let Some(raw_gitdir) = first_line.trim().strip_prefix("gitdir:").map(str::trim) else {
+        return String::new();
+    };
+    if raw_gitdir.is_empty() {
+        return String::new();
+    }
+    let raw_path = Path::new(raw_gitdir);
+    let gitdir = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        repo.join(raw_path)
+    };
+    if !gitdir.is_dir() || !gitdir.join("HEAD").is_file() {
+        return String::new();
+    }
+    let commondir_file = gitdir.join("commondir");
+    if commondir_file.is_file() {
+        let common_raw = read_lossy(&commondir_file);
+        if let Some(common_line) = common_raw.lines().find(|l| !l.trim().is_empty()).map(str::trim) {
+            let common_path = Path::new(common_line);
+            let common_dir = if common_path.is_absolute() {
+                common_path.to_path_buf()
+            } else {
+                gitdir.join(common_path)
+            };
+            if common_dir.join("config").is_file() {
+                return read_lossy(&common_dir.join("config"));
+            }
+        }
+    }
+    read_lossy(&gitdir.join("config"))
+}
+
 /// Traits are plain filesystem facts so the same repo always compiles the same way.
 pub fn detect_traits(repo: &Path) -> BTreeSet<String> {
     let mut t = BTreeSet::new();
@@ -78,12 +192,7 @@ pub fn detect_traits(repo: &Path) -> BTreeSet<String> {
     .unwrap_or(serde_json::Value::Null);
     let pyproject = read_lossy(&repo.join("pyproject.toml")).to_ascii_lowercase();
     let requirements = read_lossy(&repo.join("requirements.txt")).to_ascii_lowercase();
-    let cargo = format!(
-        "{}\n{}",
-        read_lossy(&repo.join("Cargo.toml")),
-        read_lossy(&repo.join("src-tauri").join("Cargo.toml"))
-    )
-    .to_ascii_lowercase();
+    let cargo_paths = [repo.join("Cargo.toml"), repo.join("src-tauri").join("Cargo.toml")];
 
     let has_tauri = repo.join("src-tauri").is_dir();
     let has_electron = has_dep(&pkg, &["electron"]);
@@ -106,20 +215,21 @@ pub fn detect_traits(repo: &Path) -> BTreeSet<String> {
         }
         found
     };
-    let native_gui = ["eframe", "egui", "iced", "slint", "winit"]
+    let native_gui = cargo_paths
         .iter()
-        .any(|n| cargo.contains(&format!("\n{n} ")) || cargo.contains(&format!("\n{n}=")));
+        .any(|p| cargo_has_dep(p, &["eframe", "egui", "iced", "slint", "winit"]));
     if has_tauri || has_electron || py_gui || dotnet_gui || native_gui {
         t.insert("desktop-gui".to_string());
     }
 
+    let cargo_windows = cargo_paths
+        .iter()
+        .any(|p| cargo_has_dep(p, &["windows", "windows-sys", "winapi"]));
     if has_tauri
         || repo.join("gloria.toml").is_file()
         || dir_has_ext(repo, "iss")
         || has_csproj
-        || cargo.contains("\nwindows ")
-        || cargo.contains("\nwindows-sys")
-        || cargo.contains("\nwinapi")
+        || cargo_windows
     {
         t.insert("windows-app".to_string());
     }
@@ -135,11 +245,13 @@ pub fn detect_traits(repo: &Path) -> BTreeSet<String> {
         t.insert("web-ui".to_string());
     }
 
-    if repo.join("build.gradle").is_file()
-        || repo.join("build.gradle.kts").is_file()
-        || repo.join("app").join("src").join("main").join("AndroidManifest.xml").is_file()
+    let is_android = repo.join("app").join("src").join("main").join("AndroidManifest.xml").is_file()
         || repo.join("AndroidManifest.xml").is_file()
-    {
+        || gradle_is_android(&repo.join("build.gradle"))
+        || gradle_is_android(&repo.join("build.gradle.kts"))
+        || gradle_is_android(&repo.join("app").join("build.gradle"))
+        || gradle_is_android(&repo.join("app").join("build.gradle.kts"));
+    if is_android {
         t.insert("android-app".to_string());
     }
 
@@ -148,7 +260,7 @@ pub fn detect_traits(repo: &Path) -> BTreeSet<String> {
         t.insert("cli-backend".to_string());
     }
 
-    let git_config = read_lossy(&repo.join(".git").join("config")).to_ascii_lowercase();
+    let git_config = read_git_config(repo).to_ascii_lowercase();
     if repo.join(".github").is_dir() || git_config.contains("github.com") {
         t.insert("has-github-remote".to_string());
     }
@@ -173,42 +285,71 @@ fn split_list(v: &str) -> Vec<String> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .split(',')
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase())
+        .map(|s| {
+            s.trim()
+                .trim_matches(['"', '\''])
+                .trim()
+                .to_ascii_lowercase()
+        })
         .filter(|s| !s.is_empty())
         .collect()
 }
 
-pub fn parse_rule(name: &str, raw: &str) -> RuleFile {
+fn strip_quotes(v: &str) -> &str {
+    v.trim().trim_matches(['"', '\'']).trim()
+}
+
+/// Canonical frontmatter parser shared by `compile.rs` and `rules.rs`.
+pub(crate) fn parse_rule_frontmatter(raw: &str) -> ParsedFrontmatter {
     let text = raw
-        .trim_start_matches('\u{FEFF}')
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(raw)
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    let mut apply_when = vec!["always".to_string()];
+
+    let mut apply_when: Vec<String> = Vec::new();
     let mut mode: Option<RuleMode> = None;
-    let mut trigger = None;
+    let mut trigger: Option<String> = None;
     let mut body = text.as_str();
 
     if let Some(rest) = text.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---\n").map(|i| (i, i + 5)).or_else(|| {
-            rest.strip_suffix("\n---").map(|s| (s.len(), rest.len()))
-        }) {
-            let front = &rest[..end.0];
-            body = &rest[end.1..];
-            for line in front.lines() {
-                let Some((k, v)) = line.split_once(':') else { continue };
+        let mut fm_lines = Vec::new();
+        let mut body_start = None;
+        let mut offset = 0usize;
+        for line in rest.split_inclusive('\n') {
+            offset += line.len();
+            if line.trim_end_matches('\n') == "---" {
+                body_start = Some(offset);
+                break;
+            }
+            fm_lines.push(line.trim_end_matches('\n'));
+        }
+        if let Some(start) = body_start {
+            body = &rest[start..];
+            for line in fm_lines {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let Some((k, v)) = trimmed.split_once(':') else {
+                    continue;
+                };
                 match k.trim().to_ascii_lowercase().as_str() {
                     "apply_when" => apply_when = split_list(v),
                     "mode" => {
-                        mode = Some(if v.trim().eq_ignore_ascii_case("reference") {
-                            RuleMode::Reference
-                        } else {
-                            RuleMode::Inline
-                        })
+                        let cleaned = strip_quotes(v);
+                        if !cleaned.is_empty() {
+                            mode = Some(if cleaned.eq_ignore_ascii_case("reference") {
+                                RuleMode::Reference
+                            } else {
+                                RuleMode::Inline
+                            });
+                        }
                     }
                     "trigger" => {
-                        let t = v.trim().trim_matches('"').trim();
-                        if !t.is_empty() {
-                            trigger = Some(t.to_string());
+                        let cleaned = strip_quotes(v);
+                        if !cleaned.is_empty() {
+                            trigger = Some(cleaned.to_string());
                         }
                     }
                     _ => {}
@@ -217,33 +358,125 @@ pub fn parse_rule(name: &str, raw: &str) -> RuleFile {
         }
     }
 
-    let body = body.trim_matches('\n').to_string();
-    let mode = mode.unwrap_or(if body.lines().count() <= 15 {
+    if apply_when.is_empty() {
+        apply_when.push("always".to_string());
+    }
+    let non_empty_lines = body.lines().filter(|l| !l.trim().is_empty()).count();
+    let mode = mode.unwrap_or(if non_empty_lines <= 15 {
         RuleMode::Inline
     } else {
         RuleMode::Reference
     });
-    let title = body
-        .lines()
-        .find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string()));
 
-    RuleFile {
-        name: name.to_string(),
+    ParsedFrontmatter {
         apply_when,
         mode,
         trigger,
+        body: body.to_string(),
+    }
+}
+
+#[derive(Default)]
+struct FenceState {
+    active: Option<(char, usize)>,
+}
+
+impl FenceState {
+    /// Updates fence state for `line` and returns `true` if `line` is a fence
+    /// delimiter or lies inside an open fenced code block.
+    fn step(&mut self, line: &str) -> bool {
+        let trimmed = line.trim_start();
+        if let Some((ch, min_len)) = self.active {
+            if trimmed.starts_with(ch) {
+                let count = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+                if count >= min_len && trimmed[count..].trim().is_empty() {
+                    self.active = None;
+                }
+            }
+            return true;
+        }
+        if let Some(first) = trimmed.chars().next() {
+            if first == '`' || first == '~' {
+                let count = trimmed.bytes().take_while(|&b| b == first as u8).count();
+                if count >= 3 {
+                    let info = &trimmed[count..];
+                    if first == '~' || !info.contains('`') {
+                        self.active = Some((first, count));
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        self.active.is_some()
+    }
+}
+
+pub fn parse_rule(name: &str, raw: &str) -> RuleFile {
+    let fm = parse_rule_frontmatter(raw);
+    let body = fm.body.trim_matches('\n').to_string();
+    let mut fence = FenceState::default();
+    let title = body.lines().find_map(|l| {
+        if fence.step(l) {
+            return None;
+        }
+        l.strip_prefix("# ").map(|t| t.trim().to_string())
+    });
+
+    RuleFile {
+        name: name.to_string(),
+        apply_when: fm.apply_when,
+        mode: fm.mode,
+        trigger: fm.trigger,
         title,
         body,
     }
 }
 
-/// Top-level `- ` bullets with their indented continuation lines.
+/// Top-level `- ` bullets with their indented continuation lines, ignoring
+/// fenced code blocks (` ``` ` / `~~~`).
 fn bullets(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut fence = FenceState::default();
+    let mut bullet_fence = false;
     for line in body.lines() {
+        let was_open = fence.is_open();
+        let is_fence_or_inside = fence.step(line);
+        if is_fence_or_inside {
+            if !was_open {
+                if (line.starts_with(' ') || line.starts_with('\t'))
+                    && out.last().is_some_and(|s| !s.is_empty())
+                {
+                    bullet_fence = true;
+                    if let Some(last) = out.last_mut() {
+                        last.push('\n');
+                        last.push_str(line.trim_end());
+                    }
+                } else {
+                    bullet_fence = false;
+                    if out.last().is_some_and(|s| !s.is_empty()) {
+                        out.push(String::new());
+                    }
+                }
+            } else {
+                if bullet_fence {
+                    if let Some(last) = out.last_mut() {
+                        last.push('\n');
+                        last.push_str(line.trim_end());
+                    }
+                }
+                if !fence.is_open() {
+                    bullet_fence = false;
+                }
+            }
+            continue;
+        }
         if line.starts_with("- ") {
             out.push(line.trim_end().to_string());
-        } else if let Some(last) = out.last_mut() {
+        } else if let Some(last) = out.last_mut().filter(|s| !s.is_empty()) {
             if line.starts_with(' ') || line.starts_with('\t') {
                 if !line.trim().is_empty() {
                     last.push('\n');
@@ -279,13 +512,34 @@ fn matches(conds: &[String], traits: &BTreeSet<String>) -> bool {
 }
 
 fn section_bounds(lines: &[&str], pred: impl Fn(&str) -> bool) -> Option<(usize, usize)> {
-    let start = lines.iter().position(|l| pred(l.trim_end()))?;
-    let end = lines[start + 1..]
-        .iter()
-        .position(|l| l.starts_with("## ") || is_marker_line(l))
-        .map(|i| start + 1 + i)
-        .unwrap_or(lines.len());
-    Some((start, end))
+    let mut fence = FenceState::default();
+    let mut start = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if fence.step(line) {
+            continue;
+        }
+        if let Some(first) = start {
+            if line.starts_with("## ") || is_marker_line(line) {
+                return Some((first, idx));
+            }
+        } else if pred(line.trim_end()) {
+            start = Some(idx);
+        }
+    }
+    start.map(|s| (s, lines.len()))
+}
+
+fn find_outside_fence(lines: &[&str], pred: impl Fn(&str) -> bool) -> Option<usize> {
+    let mut fence = FenceState::default();
+    for (idx, line) in lines.iter().enumerate() {
+        if fence.step(line) {
+            continue;
+        }
+        if pred(line) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 pub fn is_marker_line(line: &str) -> bool {
@@ -299,13 +553,18 @@ fn guardrail_topics(agents: &str) -> BTreeSet<String> {
     let Some((s, e)) = section_bounds(&lines, |l| l.starts_with(GUARDRAILS_PREFIX)) else {
         return BTreeSet::new();
     };
-    lines[s + 1..e].iter().filter_map(|l| topic_of(l)).collect()
+    let mut fence = FenceState::default();
+    lines[s + 1..e]
+        .iter()
+        .copied()
+        .filter(|&l| !fence.step(l))
+        .filter_map(topic_of)
+        .collect()
 }
 
 fn pointer_title(rule: &RuleFile) -> String {
     let raw = rule.title.clone().unwrap_or_else(|| {
-        rule.name
-            .trim_end_matches(".md")
+        strip_md_ext(&rule.name)
             .split(['-', '_'])
             .filter(|w| !w.is_empty())
             .map(|w| {
@@ -357,18 +616,26 @@ pub fn compile_rules(
         match rule.mode {
             RuleMode::Inline => {
                 for b in bullets(&rule.body) {
-                    let first = b.lines().next().unwrap_or_default();
-                    if !detect_stubs(first).is_empty() {
-                        continue;
-                    }
                     let (keep, text) = match tag.captures(&b) {
                         Some(c) => {
                             let conds = split_list(&c[1]);
+                            for cond in &conds {
+                                if !KNOWN_TRAITS.contains(&cond.as_str()) {
+                                    report.warnings.push(format!(
+                                        "{}: unknown bullet trait '{cond}'",
+                                        rule.name
+                                    ));
+                                }
+                            }
                             let rest = format!("- {}", &b[c.get(0).unwrap().end()..]);
-                            (matches(&conds, traits), rest)
+                            (file_match && matches(&conds, traits), rest)
                         }
                         None => (file_match, b.clone()),
                     };
+                    let first = text.lines().next().unwrap_or_default();
+                    if !detect_stubs(first).is_empty() {
+                        continue;
+                    }
                     if !keep {
                         continue;
                     }
@@ -388,7 +655,14 @@ pub fn compile_rules(
                 let all = bullets(&rule.body);
                 let filled = all
                     .iter()
-                    .filter(|b| detect_stubs(b.lines().next().unwrap_or_default()).is_empty())
+                    .filter(|b| {
+                        let first = b.lines().next().unwrap_or_default();
+                        let stripped = match tag.captures(first) {
+                            Some(c) => format!("- {}", &first[c.get(0).unwrap().end()..]),
+                            None => first.to_string(),
+                        };
+                        detect_stubs(&stripped).is_empty()
+                    })
                     .count();
                 if filled == 0 && (!all.is_empty() || rule.body.trim().is_empty()) {
                     continue;
@@ -436,11 +710,9 @@ fn replace_section(lines: &mut Vec<String>, heading_prefix: &str, default_headin
         }
         None if !block.is_empty() => {
             let view: Vec<&str> = lines.iter().map(String::as_str).collect();
-            let at = view
-                .iter()
-                .position(|l| l.starts_with(GUARDRAILS_PREFIX))
-                .or_else(|| view.iter().position(|l| l.starts_with(DONE_PREFIX)))
-                .or_else(|| view.iter().position(|l| is_marker_line(l)))
+            let at = find_outside_fence(&view, |l| l.starts_with(GUARDRAILS_PREFIX))
+                .or_else(|| find_outside_fence(&view, |l| l.starts_with(DONE_PREFIX)))
+                .or_else(|| find_outside_fence(&view, is_marker_line))
                 .unwrap_or(view.len());
             if at > 0 && !lines[at - 1].trim().is_empty() {
                 block.insert(0, String::new());
@@ -468,11 +740,15 @@ pub fn compile_agents_text(
     let (inline, pointers) = compile_rules(rules, traits, &overrides, report);
     report.traits = traits.iter().cloned().collect();
 
-    let mut lines: Vec<String> = norm
-        .lines()
-        .filter(|l| !is_marker_line(l))
-        .map(str::to_string)
-        .collect();
+    let mut fence = FenceState::default();
+    let mut lines: Vec<String> = Vec::new();
+    for l in norm.lines() {
+        let in_fence = fence.step(l);
+        if !in_fence && is_marker_line(l) {
+            continue;
+        }
+        lines.push(l.to_string());
+    }
     replace_section(&mut lines, "## Personal Rules", PERSONAL_HEADING, &inline);
     replace_section(&mut lines, "## Playbooks", PLAYBOOKS_HEADING, &pointers);
 
@@ -550,5 +826,71 @@ mod tests {
         assert!(out.ends_with("- tests\n\n<!-- brain-sync: bbbbbbbbbbbb repo: cccccccccccc -->\n"));
         let again = compile_agents_text(&out, &rules, &t, "<!-- brain-sync: bbbbbbbbbbbb repo: cccccccccccc -->", &mut rep);
         assert_eq!(out, again);
+    }
+
+    #[test]
+    fn frontmatter_empty_quotes_and_defaults() {
+        let empty_fm = parse_rule("x.MD", "\u{FEFF}---\r\n---\r\n- **A:** b\r\n");
+        assert_eq!(empty_fm.apply_when, vec!["always"]);
+        assert_eq!(empty_fm.mode, RuleMode::Inline);
+        assert_eq!(pointer_title(&empty_fm), "X");
+
+        let quoted = parse_rule(
+            "q.md",
+            "---\napply_when: []\nmode: 'reference'\ntrigger: 'Before deploy'\n---\n- **A:** b\n",
+        );
+        assert_eq!(quoted.apply_when, vec!["always"]);
+        assert_eq!(quoted.mode, RuleMode::Reference);
+        assert_eq!(quoted.trigger.as_deref(), Some("Before deploy"));
+    }
+
+    #[test]
+    fn tagged_stub_is_skipped_and_file_apply_when_intersects_bullet_tag() {
+        let rule = parse_rule(
+            "ui.md",
+            "---\napply_when: desktop-gui\nmode: inline\n---\n- [desktop-gui] **Empty:** <fill>\n- [web-ui] **WebOnly:** hidden\n- [typo-trait] **Bad:** warn\n",
+        );
+        let mut rep = CompileReport::default();
+        let (inline, _) = compile_rules(
+            std::slice::from_ref(&rule),
+            &traits(&["always", "web-ui"]),
+            &BTreeSet::new(),
+            &mut rep,
+        );
+        assert!(inline.is_empty());
+        assert!(rep.warnings.iter().any(|w| w.contains("typo-trait")));
+
+        let mut rep2 = CompileReport::default();
+        let (inline2, _) = compile_rules(
+            &[rule],
+            &traits(&["always", "desktop-gui"]),
+            &BTreeSet::new(),
+            &mut rep2,
+        );
+        assert!(inline2.is_empty());
+    }
+
+    #[test]
+    fn fenced_code_blocks_do_not_corrupt_bullets_sections_or_markers() {
+        let rule = parse_rule(
+            "code.md",
+            "---\napply_when: always\nmode: inline\n---\n```markdown\n- **Fake:** inside fence\n```\n- **Real:** outside fence\n",
+        );
+        let mut rep = CompileReport::default();
+        let (inline, _) = compile_rules(&[rule], &traits(&["always"]), &BTreeSet::new(), &mut rep);
+        assert_eq!(inline, vec!["- **Real:** outside fence"]);
+
+        let agents = "# AGENTS.md\n\n## Commands\n```md\n## Personal Rules (Brain)\n<!-- brain-sync: 111111111111 -->\n```\n\n## Done Criteria\n- ok\n\n<!-- brain-sync: aaaaaaaaaaaa -->\n";
+        let rules = vec![parse_rule("w.md", "- **Rule:** value\n")];
+        let out = compile_agents_text(
+            agents,
+            &rules,
+            &traits(&["always"]),
+            "<!-- brain-sync: bbbbbbbbbbbb -->",
+            &mut rep,
+        );
+        assert!(out.contains("```md\n## Personal Rules (Brain)\n<!-- brain-sync: 111111111111 -->\n```"));
+        assert!(out.contains("## Personal Rules (Brain)\n- **Rule:** value\n"));
+        assert!(out.ends_with("<!-- brain-sync: bbbbbbbbbbbb -->\n"));
     }
 }

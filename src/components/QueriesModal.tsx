@@ -13,6 +13,7 @@ import {
 import { api } from "../api";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import type { ToastItem } from "../types";
+import { formatElapsed } from "../utils";
 
 export interface BackgroundQuery {
   id: string;
@@ -34,12 +35,6 @@ interface QueriesModalProps {
   queries: BackgroundQuery[];
   onClose: () => void;
   onToast?: (tone: ToastItem["tone"], title: string, detail?: string) => void;
-}
-
-function formatElapsed(startedAt: number, now: number): string {
-  const sec = Math.max(0, Math.floor((now - startedAt) / 1000));
-  const m = Math.floor(sec / 60);
-  return m > 0 ? `${m}m ${String(sec % 60).padStart(2, "0")}s` : `${sec}s`;
 }
 
 function KindIcon({ kind }: { kind: BackgroundQuery["kind"] }) {

@@ -1,4 +1,4 @@
-# projectGloria app release. Copy to .github/workflows/release.yml and edit only the `build` job.
+# Brain app release workflow (based on projectGloria/GloriaSetup/templates/release.yml).
 #
 # Runs only when started on purpose: /gloria-github-release, or `gh workflow run release.yml`.
 # Pushing to main never releases.
@@ -35,10 +35,11 @@ jobs:
   build:
     needs: check
     runs-on: windows-latest
-    env:
-      VERSION: ${{ needs.check.outputs.version }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -66,7 +67,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           npx tsc --noEmit
           cargo test --manifest-path src-tauri/Cargo.toml --locked
-          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Build Tauri release binary
         shell: pwsh
@@ -86,6 +87,7 @@ jobs:
         with:
           name: app
           path: stage/
+          retention-days: 7
           if-no-files-found: error
 
   release:

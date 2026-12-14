@@ -19,6 +19,9 @@ Generate a complete, high-signal `README.md` and visual assets (`banner.svg` + U
 
 Execute these phases in order inside the repository root.
 
+### Phase 0: Brain Check
+Check if `.brain/` (with rule files) and `AGENTS.md` exist in the repo root. If either is missing, pause and ask: `There's no .brain/ folder or AGENTS.md in this project — want me to initialize Brain here first ("yes"), or continue without it ("skip")?` On `yes`, run `/gloria-init-brain` (`AGENTS.md` + `brain sync --accept-repo`) first; on `skip`, continue using `%USERPROFILE%\.brain\commit-and-push.md` as read-only fallback (e.g. `C:\Users\you` path privacy).
+
 ### Phase 1: Codebase & Asset Discovery
 Inspect the workspace to gather ground truth:
 1. **Metadata:** Read `git remote -v` (for `owner/repo` badge URLs) and project manifests (`manifest.json`, `package.json`, `pyproject.toml`, `Cargo.toml`, `tauri.conf.json`, `*.csproj`, etc.) for exact name, version, runtime, and dependencies.

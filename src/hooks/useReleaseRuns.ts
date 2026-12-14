@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
+import { repoName } from "../utils";
 import type {
   ReleaseDoneEvent,
   ReleaseJob,
@@ -15,8 +16,6 @@ const MAX_LINES = 4000;
 const FLUSH_MS = 80;
 
 type Toast = (tone: ToastItem["tone"], title: string, detail?: string) => void;
-
-const repoName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
 
 const INITIAL_STEPS: Array<{ id: ReleaseStepState["id"]; label: string }> = [
   { id: "preflight", label: "Preflight" },
@@ -59,7 +58,10 @@ export function useReleaseRuns(onToast: Toast) {
   };
 
   const flush = useCallback(() => {
-    flushTimer.current = null;
+    if (flushTimer.current !== null) {
+      window.clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
     if (pending.current.size === 0) return;
     const batch = pending.current;
     pending.current = new Map();
@@ -92,10 +94,17 @@ export function useReleaseRuns(onToast: Toast) {
   useEffect(() => {
     let disposed = false;
     const unlisten: Array<() => void> = [];
-    const keep = (p: Promise<() => void>) =>
-      p.then((u) => (disposed ? u() : unlisten.push(u))).catch(() => {});
+    const keep = (eventName: string, p: Promise<() => void>) =>
+      p
+        .then((u) => (disposed ? u() : unlisten.push(u)))
+        .catch((err) => {
+          if (disposed) return;
+          console.error(`Failed to subscribe to ${eventName}:`, err);
+          toastRef.current("error", `Could not subscribe to ${eventName}`, String(err));
+        });
 
     keep(
+      "release-step",
       listen<ReleaseStepEvent>("release-step", ({ payload }) => {
         const repoPath = runToRepo.current.get(payload.run_id);
         if (!repoPath) return;
@@ -106,6 +115,7 @@ export function useReleaseRuns(onToast: Toast) {
             ...prev,
             [repoPath]: {
               ...job,
+              run_url: payload.run_url ?? job.run_url,
               steps: job.steps.map((s) =>
                 s.id === payload.step_id
                   ? { ...s, status: payload.status, detail: payload.detail ?? s.detail }
@@ -118,6 +128,7 @@ export function useReleaseRuns(onToast: Toast) {
     );
 
     keep(
+      "release-log",
       listen<ReleaseLogEvent>("release-log", ({ payload }) => {
         const repoPath = runToRepo.current.get(payload.run_id);
         if (repoPath) queueLine(repoPath, payload.stream, payload.text);
@@ -125,15 +136,18 @@ export function useReleaseRuns(onToast: Toast) {
     );
 
     keep(
+      "release-done",
       listen<ReleaseDoneEvent>("release-done", ({ payload }) => {
         const repoPath = runToRepo.current.get(payload.run_id);
         if (!repoPath) return;
         runToRepo.current.delete(payload.run_id);
         flush();
 
+        const verified = payload.ok && !!payload.release_url && payload.assets.length > 0;
+        const error = payload.ok && !verified ? "GitHub publication could not be verified." : payload.error;
         const nextStatus: ReleaseJob["status"] = payload.cancelled
           ? "stopped"
-          : payload.ok
+          : verified
           ? "done"
           : "failed";
 
@@ -151,7 +165,7 @@ export function useReleaseRuns(onToast: Toast) {
               run_url: payload.run_url ?? job.run_url,
               release_url: payload.release_url ?? job.release_url,
               assets: payload.assets,
-              error: payload.error,
+              error,
               diagnosis: payload.diagnosis ?? null,
             },
           };
@@ -162,13 +176,13 @@ export function useReleaseRuns(onToast: Toast) {
           toastRef.current(
             "success",
             `Released ${name} v${payload.new_version}`,
-            payload.release_url ?? "GitHub Release is live."
+            payload.release_url ?? undefined
           );
         } else if (nextStatus === "failed") {
           toastRef.current(
             "error",
             `Release failed for ${name} v${payload.new_version}`,
-            payload.error ?? "Check the release log in Evolve."
+            error ?? "Check the release log in Evolve."
           );
         }
       })
@@ -200,6 +214,8 @@ export function useReleaseRuns(onToast: Toast) {
       runToRepo.current.set(runId, repoPath);
 
       const job: ReleaseJob = {
+        note: options?.note?.trim() || null,
+        run_local_check: options?.runLocalCheck ?? false,
         run_id: runId,
         repo_path: repoPath,
         repo_name: repoName(repoPath),
@@ -224,8 +240,8 @@ export function useReleaseRuns(onToast: Toast) {
           run_id: runId,
           repo_path: repoPath,
           version,
-          note: options?.note?.trim() || null,
-          run_local_check: options?.runLocalCheck ?? false,
+          note: job.note,
+          run_local_check: job.run_local_check,
           retry_same_version: options?.retrySameVersion ?? false,
           pre_fix: options?.preFix ?? null,
         });
@@ -278,12 +294,15 @@ export function useReleaseRuns(onToast: Toast) {
     });
   }, []);
 
-  return {
-    jobsByRepo,
-    start,
-    cancel,
-    clear,
-  };
+  return useMemo(
+    () => ({
+      jobsByRepo,
+      start,
+      cancel,
+      clear,
+    }),
+    [jobsByRepo, start, cancel, clear]
+  );
 }
 
 export type ReleaseRuns = ReturnType<typeof useReleaseRuns>;

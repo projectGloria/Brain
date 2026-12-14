@@ -3,9 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::brain_core::{
-    compute_brain_fingerprint, compute_fingerprint_from_pairs, detect_stubs, get_brain_files,
-    is_init_filename, read_utf8, write_utf8_no_bom,
+    compute_fingerprint_from_pairs, detect_stubs, is_init_filename, read_utf8, try_get_brain_files,
+    write_utf8_no_bom,
 };
+use crate::compile::{parse_rule_frontmatter, strip_md_ext};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleSummary {
@@ -45,7 +46,7 @@ pub struct FingerprintPreview {
 }
 
 pub fn resolve_brain_dir(brain_repo_path: Option<&str>, master_dir: &Path) -> Result<PathBuf, String> {
-    if let Some(repo) = brain_repo_path {
+    if let Some(repo) = brain_repo_path.map(str::trim).filter(|s| !s.is_empty()) {
         let candidate = Path::new(repo).join("brain");
         if candidate.is_dir() {
             return Ok(candidate);
@@ -57,73 +58,23 @@ pub fn resolve_brain_dir(brain_repo_path: Option<&str>, master_dir: &Path) -> Re
     Err("Neither the Brain repository brain/ folder nor ~/.brain exists.".to_string())
 }
 
-fn parse_frontmatter(raw: &str) -> (Vec<String>, String, Option<String>, String) {
-    let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+/// Returns the text starting at the `## Non-Negotiable Rules` heading line (normalized to LF,
+/// BOM stripped, tolerating trailing whitespace on the heading and bare `\r` line endings).
+pub fn slice_from_non_negotiable_heading(text: &str) -> Option<String> {
+    let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let norm = stripped.replace("\r\n", "\n").replace('\r', "\n");
-    let Some(rest) = norm.strip_prefix("---\n") else {
-        return (vec!["always".to_string()], "inline".to_string(), None, norm);
-    };
-
-    let mut fm_lines = Vec::new();
-    let mut body_start = None;
     let mut offset = 0usize;
-    for line in rest.split_inclusive('\n') {
+    for line in norm.split_inclusive('\n') {
+        if line.trim_end_matches('\n').trim_end() == "## Non-Negotiable Rules" {
+            return Some(norm[offset..].to_string());
+        }
         offset += line.len();
-        if line.trim_end_matches('\n') == "---" {
-            body_start = Some(offset);
-            break;
-        }
-        fm_lines.push(line.trim_end_matches('\n'));
     }
-    let Some(start) = body_start else {
-        return (vec!["always".to_string()], "inline".to_string(), None, norm);
-    };
-    let body = rest[start..].to_string();
+    None
+}
 
-    let mut apply_when = Vec::new();
-    let mut mode = None;
-    let mut trigger = None;
-
-    for line in fm_lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            match key.as_str() {
-                "apply_when" => {
-                    let inner = val.trim_start_matches('[').trim_end_matches(']');
-                    apply_when = inner
-                        .split(',')
-                        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                }
-                "mode" if !val.is_empty() => {
-                    mode = Some(val.trim_matches(|c| c == '"' || c == '\'').to_string());
-                }
-                "trigger" if !val.is_empty() => {
-                    trigger = Some(val.trim_matches(|c| c == '"' || c == '\'').to_string());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if apply_when.is_empty() {
-        apply_when.push("always".to_string());
-    }
-    let mode = mode.unwrap_or_else(|| {
-        if body.lines().filter(|l| !l.trim().is_empty()).count() > 15 {
-            "reference".to_string()
-        } else {
-            "inline".to_string()
-        }
-    });
-
-    (apply_when, mode, trigger, body)
+pub fn has_non_negotiable_heading(text: &str) -> bool {
+    slice_from_non_negotiable_heading(text).is_some()
 }
 
 fn build_rule_document(name: &str, path: &Path, raw: String) -> RuleDocument {
@@ -134,12 +85,17 @@ fn build_rule_document(name: &str, path: &Path, raw: String) -> RuleDocument {
     } else {
         detect_stubs(&raw)
     };
-    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let has_non_negotiable_marker = norm.lines().any(|l| l.trim_end() == "## Non-Negotiable Rules");
+    let norm = raw
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(&raw)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let has_non_negotiable_marker = has_non_negotiable_heading(&norm);
     let (apply_when, mode, trigger, body) = if is_init {
         (vec!["compiler".to_string()], "prompt".to_string(), None, norm)
     } else {
-        parse_frontmatter(&raw)
+        let fm = parse_rule_frontmatter(&raw);
+        (fm.apply_when, fm.mode.as_str().to_string(), fm.trigger, fm.body)
     };
 
     RuleDocument {
@@ -167,17 +123,23 @@ pub fn list_rules(brain_dir: &Path) -> Result<Vec<RuleSummary>, String> {
         .map_err(|e| format!("Failed to read '{}': {e}", brain_dir.display()))?;
 
     for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
+        let p = entry.path();
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if !name.to_ascii_lowercase().ends_with(".md") {
             continue;
         }
-        let raw = read_utf8(&p)?;
+        // One unreadable rule file must not abort listing the remaining rules.
+        let Ok(raw) = read_utf8(&p) else {
+            continue;
+        };
         let doc = build_rule_document(name, &p, raw);
         docs.push(RuleSummary {
             name: doc.name,
@@ -214,16 +176,17 @@ pub fn read_rule(brain_dir: &Path, name: &str) -> Result<RuleDocument, String> {
 pub fn save_rule(brain_dir: &Path, name: &str, raw_content: &str) -> Result<RuleDocument, String> {
     let safe_name = sanitize_rule_filename(name)?;
     let path = brain_dir.join(&safe_name);
-    if is_init_filename(&safe_name) {
-        let norm = raw_content.replace("\r\n", "\n");
-        if !norm.contains("## Non-Negotiable Rules\n") {
-            return Err(
-                "init.md must preserve the exact '## Non-Negotiable Rules' heading required for skill compilation."
-                    .to_string(),
-            );
-        }
+    let normalized = raw_content
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(raw_content)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if is_init_filename(&safe_name) && !has_non_negotiable_heading(&normalized) {
+        return Err(
+            "init.md must preserve the exact '## Non-Negotiable Rules' heading required for skill compilation."
+                .to_string(),
+        );
     }
-    let normalized = raw_content.replace("\r\n", "\n");
     write_utf8_no_bom(&path, &normalized)?;
     Ok(build_rule_document(&safe_name, &path, normalized))
 }
@@ -247,7 +210,7 @@ pub fn create_rule(brain_dir: &Path, raw_name: &str) -> Result<RuleDocument, Str
         return Err(format!("Rule '{}' already exists.", safe_name));
     }
 
-    let stem = safe_name.trim_end_matches(".md");
+    let stem = strip_md_ext(&safe_name);
     let template = format!(
         "---\napply_when: always\nmode: inline\n---\n- **{stem}:** Describe a concrete rule here.\n"
     );
@@ -273,34 +236,36 @@ pub fn preview_fingerprint(
     file_name: Option<&str>,
     draft_content: Option<&str>,
 ) -> Result<FingerprintPreview, String> {
-    let saved_fingerprint = compute_brain_fingerprint(brain_dir, None)?;
-    let files = get_brain_files(brain_dir, None);
+    let files = try_get_brain_files(brain_dir, None)?;
 
-    let mut pairs: Vec<(String, String)> = Vec::with_capacity(files.len());
+    let mut saved_pairs: Vec<(String, String)> = Vec::with_capacity(files.len());
+    let mut draft_pairs: Vec<(String, String)> = Vec::with_capacity(files.len() + 1);
     let target_lower = file_name.map(|s| s.to_ascii_lowercase());
     let mut replaced = false;
 
     for f in files {
+        let raw = read_utf8(&f.path)?;
+        saved_pairs.push((f.name.clone(), raw.clone()));
         if let (Some(target), Some(draft)) = (&target_lower, draft_content) {
             if f.name.to_ascii_lowercase() == *target {
-                pairs.push((f.name, draft.to_string()));
+                draft_pairs.push((f.name, draft.to_string()));
                 replaced = true;
                 continue;
             }
         }
-        let raw = read_utf8(&f.path)?;
-        pairs.push((f.name, raw));
+        draft_pairs.push((f.name, raw));
     }
 
     if !replaced {
         if let (Some(name), Some(draft)) = (file_name, draft_content) {
             if !is_init_filename(name) && name.to_ascii_lowercase().ends_with(".md") {
-                pairs.push((name.to_string(), draft.to_string()));
+                draft_pairs.push((name.to_string(), draft.to_string()));
             }
         }
     }
 
-    let draft_fingerprint = compute_fingerprint_from_pairs(&pairs);
+    let saved_fingerprint = compute_fingerprint_from_pairs(&saved_pairs);
+    let draft_fingerprint = compute_fingerprint_from_pairs(&draft_pairs);
 
     let (stubs, has_non_negotiable_marker) = match (file_name, draft_content) {
         (Some(name), Some(draft)) => {
@@ -310,9 +275,7 @@ pub fn preview_fingerprint(
             } else {
                 detect_stubs(draft)
             };
-            let has_marker = draft
-                .replace("\r\n", "\n")
-                .contains("## Non-Negotiable Rules\n");
+            let has_marker = has_non_negotiable_heading(draft);
             (s, has_marker)
         }
         _ => (Vec::new(), true),
@@ -343,7 +306,10 @@ fn sanitize_rule_filename(name: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_frontmatter, sanitize_rule_filename};
+    use super::{
+        has_non_negotiable_heading, sanitize_rule_filename, slice_from_non_negotiable_heading,
+    };
+    use crate::compile::parse_rule_frontmatter;
 
     #[test]
     fn rejects_drive_relative_and_odd_names() {
@@ -351,21 +317,33 @@ mod tests {
         assert!(sanitize_rule_filename("../x.md").is_err());
         assert!(sanitize_rule_filename("a b.md").is_err());
         assert!(sanitize_rule_filename("workflow.txt").is_err());
+        assert!(sanitize_rule_filename("CON.md").is_err());
         assert_eq!(sanitize_rule_filename(" local-notes.md ").unwrap(), "local-notes.md");
     }
 
     #[test]
     fn parse_frontmatter_handles_bom_brackets_quotes_and_defaults() {
-        let raw = "\u{FEFF}---\r\napply_when: [\"desktop-gui\", 'windows-app']\r\nmode: \"reference\"\r\ntrigger: 'Before packaging'\r\n---\r\n# Body\r\n- Rule\r\n";
-        let (apply_when, mode, trigger, body) = parse_frontmatter(raw);
-        assert_eq!(apply_when, vec!["desktop-gui", "windows-app"]);
-        assert_eq!(mode, "reference");
-        assert_eq!(trigger.as_deref(), Some("Before packaging"));
-        assert_eq!(body, "# Body\n- Rule\n");
+        let raw = "\u{FEFF}---\r\napply_when: [\"Desktop-GUI\", 'WINDOWS-APP']\r\nmode: \"reference\"\r\ntrigger: 'Before packaging'\r\n---\r\n# Body\r\n- Rule\r\n";
+        let fm = parse_rule_frontmatter(raw);
+        assert_eq!(fm.apply_when, vec!["desktop-gui", "windows-app"]);
+        assert_eq!(fm.mode.as_str(), "reference");
+        assert_eq!(fm.trigger.as_deref(), Some("Before packaging"));
+        assert_eq!(fm.body, "# Body\n- Rule\n");
 
-        let (def_when, def_mode, def_trig, _) = parse_frontmatter("# Plain rule\n- Item\n");
-        assert_eq!(def_when, vec!["always"]);
-        assert_eq!(def_mode, "inline");
-        assert!(def_trig.is_none());
+        let def = parse_rule_frontmatter("# Plain rule\n- Item\n");
+        assert_eq!(def.apply_when, vec!["always"]);
+        assert_eq!(def.mode.as_str(), "inline");
+        assert!(def.trigger.is_none());
+    }
+
+    #[test]
+    fn non_negotiable_heading_handles_cr_trailing_spaces_and_eof() {
+        assert!(has_non_negotiable_heading("intro\r\n## Non-Negotiable Rules   \r\nbody"));
+        assert!(has_non_negotiable_heading("intro\r## Non-Negotiable Rules"));
+        assert!(!has_non_negotiable_heading("## Non-Negotiable Rules Extra\n"));
+        assert_eq!(
+            slice_from_non_negotiable_heading("pre\r## Non-Negotiable Rules  \r- x").as_deref(),
+            Some("## Non-Negotiable Rules  \n- x")
+        );
     }
 }

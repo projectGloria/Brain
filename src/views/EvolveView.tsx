@@ -102,7 +102,7 @@ export function EvolveView({
               aria-label="Filter repositories"
             />
           </div>
-          <div className="pill-group" role="tablist" aria-label="Evolve filter">
+          <div className="pill-group" role="group" aria-label="Evolve filter">
             {(
               [
                 ["all", `All (${projects.length})`],
@@ -113,8 +113,7 @@ export function EvolveView({
               <button
                 key={id}
                 type="button"
-                role="tab"
-                aria-selected={filter === id}
+                aria-pressed={filter === id}
                 className={`filter-pill ${filter === id ? "active" : ""}`}
                 onClick={() => setFilter(id)}
               >
@@ -136,19 +135,22 @@ export function EvolveView({
               <div
                 key={p.repo_path}
                 className={`dna-project-row evolve-row ${job ? "has-job" : ""}`}
-                role="button"
-                tabIndex={0}
-                onClick={() => onOpenRelease(p.repo_path)}
-                onKeyDown={(e) => {
-                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-                    e.preventDefault();
-                    onOpenRelease(p.repo_path);
-                  }
-                }}
               >
-                <div style={{ minWidth: 0 }}>
+                <div
+                  className="dna-row-info"
+                  onClick={() => onOpenRelease(p.repo_path)}
+                >
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span className="repo-name">{p.repo}</span>
+                    <button
+                      type="button"
+                      className="dna-row-title-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenRelease(p.repo_path);
+                      }}
+                    >
+                      {p.repo}
+                    </button>
                     {p.has_gloria_toml && (
                       <HoverTip text="Has a gloria.toml manifest for GloriaSetup Windows installer packaging.">
                         <span className="status-badge ok">gloria.toml</span>
@@ -176,7 +178,11 @@ export function EvolveView({
                       <span className="mini-tag">{p.manifests.length} manifest(s)</span>
                     )}
                   </div>
-                  <div className="repo-path selectable" title={p.repo_path}>
+                  <div
+                    className="repo-path selectable"
+                    title={p.repo_path}
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     {p.repo_path}
                   </div>
                   <div className="dna-stack-row">
@@ -188,10 +194,7 @@ export function EvolveView({
                   </div>
                 </div>
 
-                <div
-                  style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}
-                  onClick={(e) => e.stopPropagation()}
-                >
+                <div className="dna-row-actions">
                   {job?.release_url && (
                     <button
                       type="button"

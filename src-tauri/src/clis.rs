@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::brain_core::{normalize_path, read_utf8};
+use crate::brain_core::{normalize_path, read_utf8, write_utf8_no_bom};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -21,6 +21,9 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(45);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const LATEST_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+/// WinGet exit code 0x8A15002B (-1978335189): "No available upgrade found".
+const WINGET_NO_UPGRADE_FOUND: i32 = 0x8A15_002B_u32 as i32;
 
 struct ConfigDef {
     key: &'static str,
@@ -251,9 +254,23 @@ fn pick_package_exe(dir: &Path, commands: &[&str]) -> Option<PathBuf> {
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v.get("entrypoint").and_then(|e| e.as_str()).map(str::to_string));
         if let Some(entry) = entry {
-            let p = dir.join(entry);
-            if p.is_file() {
-                return Some(p);
+            let entry_path = Path::new(&entry);
+            let safe_rel = !entry.trim().is_empty()
+                && entry_path.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                });
+            if safe_rel {
+                let p = dir.join(entry_path);
+                if p.is_file()
+                    && p.extension()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                {
+                    return Some(p);
+                }
             }
         }
     }
@@ -279,7 +296,15 @@ fn pick_package_exe(dir: &Path, commands: &[&str]) -> Option<PathBuf> {
             return Some(p.clone());
         }
     }
-    exes.into_iter().next()
+    exes.into_iter().find(|p| {
+        let s = stem(p);
+        !s.starts_with("unins")
+            && !s.starts_with("uninstall")
+            && !s.starts_with("helper")
+            && !s.starts_with("update")
+            && !s.contains("uninstall")
+            && !s.contains("updater")
+    })
 }
 
 /// The executable Brain runs for this CLI, if it is installed.
@@ -311,12 +336,18 @@ pub(crate) fn run_capture_in_dir_pub(
     run_capture_in_dir(program, args, cwd, timeout).map(|o| (o.exit_code, o.stdout, o.stderr, o.timed_out))
 }
 
+fn is_under_dir(path: &Path, dir: &Path) -> bool {
+    let p = normalize_path(path).to_ascii_lowercase();
+    let d = normalize_path(dir).to_ascii_lowercase();
+    if p == d {
+        return true;
+    }
+    let prefix = if d.ends_with('\\') { d } else { format!("{d}\\") };
+    p.starts_with(&prefix)
+}
+
 fn classify_source(exe: &Path) -> String {
-    let p = normalize_path(exe).to_ascii_lowercase();
-    let under = |dir: Option<PathBuf>| {
-        dir.map(|d| p.starts_with(&normalize_path(&d).to_ascii_lowercase()))
-            .unwrap_or(false)
-    };
+    let under = |dir: Option<PathBuf>| dir.map(|d| is_under_dir(exe, &d)).unwrap_or(false);
     if under(dirs::home_dir().map(|h| h.join(".local").join("bin"))) {
         "native".to_string()
     } else if under(npm_global_dir()) {
@@ -337,9 +368,22 @@ pub fn parse_version(text: &str) -> Option<String> {
 }
 
 pub fn parse_winget_version(text: &str) -> Option<String> {
-    text.lines()
+    static LABEL_SEMVER_RE: OnceLock<Regex> = OnceLock::new();
+    // English fast path first.
+    if let Some(v) = text
+        .lines()
         .find_map(|l| l.trim().strip_prefix("Version:").map(|v| v.trim().to_string()))
         .filter(|v| !v.is_empty())
+    {
+        return Some(v);
+    }
+    // Localized winget output (e.g. "Versión: 1.5.17", "バージョン: 1.5.17").
+    let re = LABEL_SEMVER_RE.get_or_init(|| {
+        Regex::new(r"^\s*[^:\r\n]+:\s*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?)\s*$")
+            .expect("valid winget version regex")
+    });
+    text.lines()
+        .find_map(|l| re.captures(l).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
 }
 
 struct RunOutput {
@@ -349,16 +393,136 @@ struct RunOutput {
     timed_out: bool,
 }
 
-fn base_command(program: &Path, args: &[&str]) -> Command {
-    let is_script = program
+fn is_batch_script(program: &Path) -> bool {
+    program
         .extension()
         .and_then(OsStr::to_str)
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-    let mut cmd = if is_script {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/D").arg("/C").arg(program).args(args);
-        c
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// Extracts the relative JS script target from a standard npm-generated `.cmd` shim.
+#[cfg(any(windows, test))]
+fn parse_npm_cmd_shim_target(raw: &str) -> Option<String> {
+    static JS_TARGET_RE: OnceLock<Regex> = OnceLock::new();
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("node.exe") && !lower.contains("_prog=node") {
+        return None;
+    }
+    let re = JS_TARGET_RE.get_or_init(|| {
+        Regex::new(r#"(?i)"%(?:dp0%|~dp0)\\?([^"\r\n]+\.(?:[cm]?js))""#)
+            .expect("valid npm shim regex")
+    });
+    let cap = re.captures(raw)?;
+    let rel = cap.get(1)?.as_str().trim_start_matches(['\\', '/']);
+    if rel.is_empty() {
+        None
     } else {
+        Some(rel.to_string())
+    }
+}
+
+/// If `shim` is a standard npm-generated `.cmd` wrapper pointing to a `.js`/`.cjs`/`.mjs`
+/// entry point, returns `(node_exe, script_path)` so we can invoke `node.exe` directly
+/// without going through `cmd.exe`.
+#[cfg(windows)]
+fn resolve_npm_cmd_shim(shim: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !shim.is_file() {
+        return None;
+    }
+    let raw = read_utf8(shim).ok()?;
+    let rel = parse_npm_cmd_shim_target(&raw)?;
+    let shim_dir = shim.parent()?;
+    let script = shim_dir.join(rel);
+    if !script.is_file() {
+        return None;
+    }
+    let local_node = shim_dir.join("node.exe");
+    let node = if local_node.is_file() {
+        local_node
+    } else if command_exists("node") {
+        resolve_tool("node")
+    } else {
+        return None;
+    };
+    Some((node, script))
+}
+
+/// Quotes one token safely for `cmd.exe /D /S /C "..."`.
+/// Embedded `"` are escaped outside quotes as `\^"` (with MSVCRT backslash doubling) so
+/// `cmd.exe` never drops out of quote mode before metacharacters (`&`, `|`, `<`, `>`, `^`).
+#[cfg(windows)]
+fn quote_cmd_arg(arg: &str) -> String {
+    let clean: String = arg
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect();
+    if clean.is_empty() {
+        return "\"\"".to_string();
+    }
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in clean.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                // Close current quoted segment, emit MSVCRT-escaped quote with cmd `^` escape, reopen.
+                for _ in 0..(backslashes * 2) {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push_str("\"\\^\"\"");
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn build_cmd_inner_command(program: &Path, args: &[&str]) -> String {
+    let prog = program.to_string_lossy();
+    let mut inner = quote_cmd_arg(&prog);
+    for a in args {
+        inner.push(' ');
+        inner.push_str(&quote_cmd_arg(a));
+    }
+    format!("\"{inner}\"")
+}
+
+fn base_command(program: &Path, args: &[&str]) -> Command {
+    let is_script = is_batch_script(program);
+    #[cfg(windows)]
+    let mut cmd = if is_script {
+        if let Some((node, script)) = resolve_npm_cmd_shim(program) {
+            let mut c = Command::new(node);
+            c.arg(script).args(args);
+            c
+        } else {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd.exe");
+            c.arg("/D").arg("/S").arg("/C");
+            c.raw_arg(build_cmd_inner_command(program, args));
+            c
+        }
+    } else {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let _ = is_script;
         let mut c = Command::new(program);
         c.args(args);
         c
@@ -388,22 +552,42 @@ pub(crate) fn scrub_host_env(cmd: &mut Command) {
 /// `ANTHROPIC_BASE_URL` is only dropped when it came from such a host session.
 fn inherited_host_vars(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let keys: Vec<_> = keys.collect();
-    let nested = keys.iter().any(|k| k == "CLAUDECODE");
+    let nested = keys
+        .iter()
+        .any(|k| k.to_string_lossy().eq_ignore_ascii_case("CLAUDECODE"));
     if !nested {
         return Vec::new();
     }
     keys.into_iter()
         .filter(|k| {
-            let k = k.to_string_lossy();
-            k == "CLAUDECODE"
-                || k == "CLAUDE_PID"
-                || k == "CLAUDE_EFFORT"
-                || k == "ANTHROPIC_BASE_URL"
-                || k.starts_with("CLAUDE_CODE_")
-                || k.starts_with("CLAUDE_AGENT_SDK_")
-                || k.starts_with("CLAUDE_PREVIEW_")
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            upper == "CLAUDECODE"
+                || upper == "CLAUDE_PID"
+                || upper == "CLAUDE_EFFORT"
+                || upper == "ANTHROPIC_BASE_URL"
+                || upper.starts_with("CLAUDE_CODE_")
+                || upper.starts_with("CLAUDE_AGENT_SDK_")
+                || upper.starts_with("CLAUDE_PREVIEW_")
         })
         .collect()
+}
+
+pub(crate) fn read_capped<R: Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = n.min(max_bytes - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                // Keep draining beyond `max_bytes` so the child never blocks on a full pipe.
+            }
+        }
+    }
+    buf
 }
 
 fn run_capture(program: &Path, args: &[&str], timeout: Duration) -> Result<RunOutput, String> {
@@ -416,6 +600,12 @@ fn run_capture_in_dir(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<RunOutput, String> {
+    if is_batch_script(program)
+        && (program.to_string_lossy().contains(['\r', '\n', '\0'])
+            || args.iter().any(|a| a.contains(['\r', '\n', '\0'])))
+    {
+        return Err("Batch script path and arguments cannot contain newlines or NUL bytes.".to_string());
+    }
     let mut cmd = base_command(program, args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -424,21 +614,17 @@ fn run_capture_in_dir(
         .spawn()
         .map_err(|e| format!("Failed to start '{}': {e}", program.display()))?;
 
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
     let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(p) = out_pipe.as_mut() {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        out_pipe
+            .map(|p| read_capped(p, MAX_CAPTURE_BYTES))
+            .unwrap_or_default()
     });
     let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(p) = err_pipe.as_mut() {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        err_pipe
+            .map(|p| read_capped(p, MAX_CAPTURE_BYTES))
+            .unwrap_or_default()
     });
 
     let start = Instant::now();
@@ -452,7 +638,13 @@ fn run_capture_in_dir(
                 break child.wait().ok();
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(format!("Failed waiting for '{}': {e}", program.display())),
+            Err(e) => {
+                let _ = kill_tree(child.id());
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(format!("Failed waiting for '{}': {e}", program.display()));
+            }
         }
     };
 
@@ -469,19 +661,44 @@ fn run_capture_in_dir(
 pub(crate) fn kill_tree(pid: u32) -> Result<(), String> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let pid_s = pid.to_string();
-        run_capture_pub(
-            Path::new("taskkill.exe"),
-            &["/PID", &pid_s, "/T", "/F"],
-            Duration::from_secs(15),
-        )
-        .map(|_| ())
+        let mut cmd = Command::new("taskkill.exe");
+        cmd.args(["/PID", &pid_s, "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start taskkill for PID {pid}: {e}"))?;
+        let start = Instant::now();
+        let timeout = Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if start.elapsed() >= timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("taskkill timed out for PID {pid}"));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Failed waiting for taskkill (PID {pid}): {e}"));
+                }
+            }
+        }
     }
     #[cfg(not(windows))]
     {
         Command::new("kill")
             .arg("-9")
             .arg(pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map(|_| ())
             .map_err(|e| format!("Failed to stop process {pid}: {e}"))
@@ -527,11 +744,17 @@ fn resolve_tool(name: &str) -> PathBuf {
             }
         }
     }
-    if let Some(p) = dirs::data_local_dir()
-        .map(|d| d.join("Microsoft").join("WindowsApps").join(format!("{name}.exe")))
-        .filter(|p| p.exists())
-    {
-        return p;
+    if let Some(dir) = dirs::data_local_dir().map(|d| d.join("Microsoft").join("WindowsApps")) {
+        for ext in ["exe", "cmd"] {
+            let p = dir.join(format!("{name}.{ext}"));
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    #[cfg(windows)]
+    if name.eq_ignore_ascii_case("npm") || name.eq_ignore_ascii_case("npx") {
+        return PathBuf::from(format!("{name}.cmd"));
     }
     PathBuf::from(format!("{name}.exe"))
 }
@@ -654,6 +877,7 @@ fn lookup_latest(def: &CliDef, source: &str) -> CliLatest {
         if let Some(pkg) = def.npm_package {
             let npm = resolve_tool("npm");
             return match run_capture(&npm, &["view", pkg, "version"], LOOKUP_TIMEOUT) {
+                Ok(out) if out.timed_out => make(None, "npm", Some("npm timed out.".to_string())),
                 Ok(out) => match parse_version(&out.stdout) {
                     Some(v) => make(Some(v), "npm", None),
                     None => make(None, "npm", Some(first_line(&out.stdout, &out.stderr))),
@@ -683,41 +907,68 @@ fn lookup_latest(def: &CliDef, source: &str) -> CliLatest {
 
 /// Latest published version for each CLI, cached for ten minutes unless `force`.
 pub fn latest_versions(force: bool) -> Vec<CliLatest> {
-    let infos = list();
-    let handles: Vec<_> = CLIS
+    // Check install source via filesystem lookup only (never spawns `--version` subprocesses)
+    // and check cache before spawning any lookup threads.
+    let sources: Vec<String> = CLIS
         .iter()
-        .zip(infos)
-        .map(|(def, info)| {
-            std::thread::spawn(move || {
-                let key = format!("{}|{}", def.id, info.source);
-                if !force {
-                    if let Ok(cache) = latest_cache().lock() {
-                        if let Some((at, hit)) = cache.get(&key) {
-                            if at.elapsed() < LATEST_CACHE_TTL {
-                                return hit.clone();
-                            }
-                        }
-                    }
-                }
-                let fresh = lookup_latest(def, &info.source);
-                if fresh.error.is_none() {
-                    if let Ok(mut cache) = latest_cache().lock() {
-                        cache.insert(key, (Instant::now(), fresh.clone()));
-                    }
-                }
-                fresh
-            })
+        .map(|def| {
+            find_executable(def)
+                .as_deref()
+                .map(classify_source)
+                .unwrap_or_else(|| "-".to_string())
         })
         .collect();
-    handles
+
+    let mut results: Vec<Option<CliLatest>> = vec![None; CLIS.len()];
+    if !force {
+        let cache = latest_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for (i, (def, src)) in CLIS.iter().zip(&sources).enumerate() {
+            let key = format!("{}|{}", def.id, src);
+            if let Some((at, hit)) = cache.get(&key) {
+                if at.elapsed() < LATEST_CACHE_TTL {
+                    results[i] = Some(hit.clone());
+                }
+            }
+        }
+    }
+
+    let handles: Vec<(usize, &'static CliDef, std::thread::JoinHandle<CliLatest>)> = CLIS
+        .iter()
+        .zip(sources)
+        .enumerate()
+        .filter(|(i, _)| results[*i].is_none())
+        .map(|(i, (def, src))| {
+            let handle = std::thread::spawn(move || {
+                let key = format!("{}|{}", def.id, src);
+                let fresh = lookup_latest(def, &src);
+                if fresh.error.is_none() {
+                    let mut cache = latest_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    cache.insert(key, (Instant::now(), fresh.clone()));
+                }
+                fresh
+            });
+            (i, def, handle)
+        })
+        .collect();
+
+    for (i, def, h) in handles {
+        results[i] = Some(h.join().unwrap_or_else(|_| CliLatest {
+            id: def.id.to_string(),
+            latest: None,
+            source: "-".to_string(),
+            error: Some("Lookup crashed.".to_string()),
+        }));
+    }
+
+    results
         .into_iter()
         .zip(CLIS)
-        .map(|(h, def)| {
-            h.join().unwrap_or_else(|_| CliLatest {
+        .map(|(opt, def)| {
+            opt.unwrap_or_else(|| CliLatest {
                 id: def.id.to_string(),
                 latest: None,
                 source: "-".to_string(),
-                error: Some("Lookup crashed.".to_string()),
+                error: Some("Lookup missing.".to_string()),
             })
         })
         .collect()
@@ -733,15 +984,23 @@ fn winget_action(verb: &str, def: &CliDef) -> (PathBuf, Vec<String>) {
 
 fn run_action(def: &CliDef, program: PathBuf, args: Vec<String>) -> Result<CliActionResult, String> {
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let is_winget_upgrade = program
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("winget"))
+        && args.first().map(String::as_str) == Some("upgrade");
     let command = format!(
         "{} {}",
         program.file_name().and_then(OsStr::to_str).unwrap_or("?"),
         args.join(" ")
     );
     let out = run_capture(&program, &arg_refs, ACTION_TIMEOUT)?;
-    if let Ok(mut cache) = latest_cache().lock() {
+    {
+        let mut cache = latest_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|k, _| !k.starts_with(&format!("{}|", def.id)));
     }
+    let already_up_to_date =
+        is_winget_upgrade && !out.timed_out && out.exit_code == Some(WINGET_NO_UPGRADE_FOUND);
     let mut log = String::new();
     log.push_str(&format!("> {command}\n"));
     if !out.stdout.is_empty() {
@@ -751,6 +1010,9 @@ fn run_action(def: &CliDef, program: PathBuf, args: Vec<String>) -> Result<CliAc
     if !out.stderr.is_empty() {
         log.push_str(&out.stderr);
         log.push('\n');
+    }
+    if already_up_to_date {
+        log.push_str("Already up to date.\n");
     }
     if out.timed_out {
         log.push_str("Timed out and was stopped.\n");
@@ -762,7 +1024,7 @@ fn run_action(def: &CliDef, program: PathBuf, args: Vec<String>) -> Result<CliAc
     let info = detect(def.id)?;
     Ok(CliActionResult {
         id: def.id.to_string(),
-        ok: !out.timed_out && out.exit_code == Some(0),
+        ok: !out.timed_out && (out.exit_code == Some(0) || already_up_to_date),
         exit_code: out.exit_code,
         command,
         log,
@@ -793,11 +1055,18 @@ pub fn update(id: &str) -> Result<CliActionResult, String> {
             resolve_tool("npm"),
             vec!["install".into(), "-g".into(), format!("{}@latest", def.npm_package.unwrap_or_default())],
         ),
-        _ => {
+        (_, "winget") => {
             if !command_exists("winget") {
                 return Err("winget (App Installer) is required to update this CLI.".to_string());
             }
             winget_action("upgrade", def)
+        }
+        _ => {
+            return Err(format!(
+                "{} is installed at '{}' (source: {source}), so Brain will not run winget upgrade to avoid creating a side-by-side duplicate. Update it using the package manager or installer you originally used.",
+                def.name,
+                exe.display()
+            ));
         }
     };
     run_action(def, program, args)
@@ -829,9 +1098,14 @@ pub fn read_config(id: &str, key: &str) -> Result<CliConfigDocument, String> {
 
 pub fn validate_config(format: &str, content: &str) -> Result<(), String> {
     match format {
-        "json" => serde_json::from_str::<serde_json::Value>(content)
-            .map(|_| ())
-            .map_err(|e| format!("Invalid JSON: {e}")),
+        "json" => {
+            let val = serde_json::from_str::<serde_json::Value>(content)
+                .map_err(|e| format!("Invalid JSON: {e}"))?;
+            if !val.is_object() {
+                return Err("Invalid JSON: config must be a JSON object at top level.".to_string());
+            }
+            Ok(())
+        }
         "toml" => toml::from_str::<toml::Value>(content)
             .map(|_| ())
             .map_err(|e| format!("Invalid TOML: {}", e.to_string().trim())),
@@ -839,7 +1113,7 @@ pub fn validate_config(format: &str, content: &str) -> Result<(), String> {
     }
 }
 
-/// Validates, backs up the current file to `<file>.bak`, then writes atomically.
+/// Validates, preserves an initial `<file>.bak` backup once, then writes atomically.
 pub fn save_config(id: &str, key: &str, content: &str) -> Result<CliConfigDocument, String> {
     let def = find_def(id)?;
     let (cfg, path) = config_def(def, key)?;
@@ -850,21 +1124,22 @@ pub fn save_config(id: &str, key: &str, content: &str) -> Result<CliConfigDocume
     }
     if path.is_file() {
         let bak = PathBuf::from(format!("{}.bak", path.to_string_lossy()));
-        fs::copy(&path, &bak).map_err(|e| format!("Failed to back up to '{}': {e}", bak.display()))?;
+        if !bak.exists() {
+            fs::copy(&path, &bak)
+                .map_err(|e| format!("Failed to back up to '{}': {e}", bak.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&bak, fs::Permissions::from_mode(0o600));
+            }
+        }
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = PathBuf::from(format!("{}.brain-tmp-{}-{}", path.to_string_lossy(), std::process::id(), nanos));
-    fs::write(&tmp, content.as_bytes()).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed to write '{}': {e}", tmp.display())
-    })?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed to replace '{}': {e}", path.display())
-    })?;
+    write_utf8_no_bom(&path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
     read_config(id, key)
 }
 
@@ -901,15 +1176,50 @@ mod tests {
         assert_eq!(parse_version("no version here"), None);
         let show = "Found Antigravity CLI [Google.AntigravityCLI]\nVersion: 1.5.17\nPublisher: Google\n";
         assert_eq!(parse_winget_version(show).as_deref(), Some("1.5.17"));
+        let localized = "Encontrado Antigravity CLI [Google.AntigravityCLI]\nVersión: 2.3.4-rc.1\nURL: https://example.com/9.9.9\n";
+        assert_eq!(parse_winget_version(localized).as_deref(), Some("2.3.4-rc.1"));
+        assert_eq!(WINGET_NO_UPGRADE_FOUND, -1978335189);
     }
 
     #[test]
     fn validates_json_and_toml() {
         assert!(validate_config("json", "{\"a\": 1}").is_ok());
         assert!(validate_config("json", "{a: 1}").is_err());
+        assert!(validate_config("json", "null").is_err());
+        assert!(validate_config("json", "123").is_err());
+        assert!(validate_config("json", "[1, 2]").is_err());
         assert!(validate_config("toml", "model = \"o3\"\n[x]\ny = 1").is_ok());
         assert!(validate_config("toml", "model = ").is_err());
         assert!(validate_config("md", "anything <goes>").is_ok());
+    }
+
+    #[test]
+    fn is_under_dir_avoids_prefix_collision() {
+        assert!(is_under_dir(Path::new(r"C:\Users\me\AppData\Roaming\npm\codex.cmd"), Path::new(r"C:\Users\me\AppData\Roaming\npm")));
+        assert!(!is_under_dir(Path::new(r"C:\Users\me\AppData\Roaming\npm-custom\codex.cmd"), Path::new(r"C:\Users\me\AppData\Roaming\npm")));
+    }
+
+    #[test]
+    fn host_vars_matching_is_case_insensitive() {
+        let keys = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let mixed = keys(&["claudecode", "anthropic_base_url", "Claude_Code_Entrypoint", "PATH"]);
+        let dropped = inherited_host_vars(mixed.into_iter());
+        assert_eq!(dropped, keys(&["claudecode", "anthropic_base_url", "Claude_Code_Entrypoint"]));
+    }
+
+    #[test]
+    fn parses_standard_npm_cmd_shims() {
+        let modern = "@ECHO off\r\nSET dp0=%~dp0\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        assert_eq!(
+            parse_npm_cmd_shim_target(modern).as_deref(),
+            Some(r"node_modules\@openai\codex\bin\codex.js")
+        );
+        let legacy = "@IF EXIST \"%~dp0\\node.exe\" (\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\foo\\cli.mjs\" %*)";
+        assert_eq!(
+            parse_npm_cmd_shim_target(legacy).as_deref(),
+            Some(r"node_modules\foo\cli.mjs")
+        );
+        assert_eq!(parse_npm_cmd_shim_target("@echo off\r\necho hello\r\n"), None);
     }
 
     #[test]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from pathlib import Path
+import os
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -25,6 +26,8 @@ HEAD_SVG_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "gloria-head.svg"
 OUT_TTF_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "GloriaShodo.ttf"
 BASE_CACHE_PATH = REPO_ROOT / "scripts" / ".cache" / "YujiSyuku-Regular.ttf"
 BASE_URL = "https://github.com/google/fonts/raw/main/ofl/yujisyuku/YujiSyuku-Regular.ttf"
+# Optional override / pin: set GLORIA_SHODO_BASE_SHA256 to verify downloaded font bytes.
+EXPECTED_BASE_SHA256 = os.environ.get("GLORIA_SHODO_BASE_SHA256", "").strip().lower()
 PREVIEW_PATH = REPO_ROOT / "scripts" / ".cache" / "gloria-shodo-preview.png"
 
 HEAD_CODEPOINT = 0xE800
@@ -35,16 +38,31 @@ def _seed_val(key: str) -> float:
     return int.from_bytes(h[:4], "little") / 2**32
 
 
+def _verify_ttf(path: Path) -> None:
+    data = path.read_bytes()
+    if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"true", b"OTTO"):
+        raise ValueError(f"Invalid TTF/OTF header in {path}")
+    if EXPECTED_BASE_SHA256:
+        actual = hashlib.sha256(data).hexdigest().lower()
+        if actual != EXPECTED_BASE_SHA256:
+            raise ValueError(f"SHA-256 mismatch for {path}: expected {EXPECTED_BASE_SHA256}, got {actual}")
+
+
 def ensure_base_font() -> Path:
     if BASE_CACHE_PATH.is_file():
+        _verify_ttf(BASE_CACHE_PATH)
         return BASE_CACHE_PATH
-    local_fallback = REPO_ROOT / "scripts" / ".cache" / "YujiSyuku-Regular.ttf"
-    if local_fallback.is_file():
-        return local_fallback
-    local_fallback.parent.mkdir(parents=True, exist_ok=True)
+    BASE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = BASE_CACHE_PATH.with_suffix(".ttf.part")
     print(f"Downloading {BASE_URL}...")
-    urllib.request.urlretrieve(BASE_URL, str(local_fallback))
-    return local_fallback
+    try:
+        urllib.request.urlretrieve(BASE_URL, str(tmp_path))
+        _verify_ttf(tmp_path)
+        tmp_path.replace(BASE_CACHE_PATH)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return BASE_CACHE_PATH
 
 
 def _emit_cw_poly(tt_pen: TTGlyphPen, pts: list[tuple[float, float]]):

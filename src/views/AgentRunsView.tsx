@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Bot,
@@ -21,6 +21,7 @@ import type {
   SkillEntry,
   ToastItem,
 } from "../types";
+import { formatElapsed } from "../utils";
 
 interface AgentRunsViewProps {
   runs: AgentRuns;
@@ -30,7 +31,7 @@ interface AgentRunsViewProps {
   preset: AgentRunPreset | null;
   onOpenFolder: (path: string) => void;
   onToast: (tone: ToastItem["tone"], title: string, detail?: string) => void;
-  footer?: React.ReactNode;
+  footer?: ReactNode;
 }
 
 type PromptMode = "skill" | "custom";
@@ -64,7 +65,12 @@ const DEFAULT_COMPOSER: Composer = {
 };
 
 function isRecord(v: unknown): v is Record<string, string> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    !Array.isArray(v) &&
+    Object.values(v).every((x) => typeof x === "string")
+  );
 }
 
 function loadComposer(): Composer {
@@ -128,11 +134,32 @@ const STATUS_TONE: Record<AgentSession["status"], string> = {
 /** Output that means the CLI has no usable login. */
 const LOGIN_RE = /not logged in|please run \/login|run `?codex login|not signed in/i;
 
-function elapsed(s: AgentSession, now: number) {
-  const ms = (s.ended_at ?? now) - s.started_at;
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(sec / 60);
-  return m > 0 ? `${m}m ${String(sec % 60).padStart(2, "0")}s` : `${sec}s`;
+const PROMPT_MODES: readonly PromptMode[] = ["skill", "custom"];
+
+function handleRadioKeyDown<T>(
+  e: KeyboardEvent<HTMLButtonElement>,
+  items: readonly T[],
+  currentIndex: number,
+  isDisabled: (item: T) => boolean,
+  onSelect: (item: T) => void
+) {
+  let delta = 0;
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") delta = 1;
+  else if (e.key === "ArrowLeft" || e.key === "ArrowUp") delta = -1;
+  else return;
+
+  e.preventDefault();
+  const len = items.length;
+  for (let step = 1; step <= len; step++) {
+    const nextIdx = (currentIndex + delta * step + len) % len;
+    if (!isDisabled(items[nextIdx])) {
+      onSelect(items[nextIdx]);
+      const group = e.currentTarget.closest('[role="radiogroup"]');
+      const radios = group?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+      radios?.[nextIdx]?.focus();
+      return;
+    }
+  }
 }
 
 export function AgentRunsView({
@@ -228,7 +255,7 @@ export function AgentRunsView({
   const skill = toolSkills.includes(form.skill) ? form.skill : toolSkills[0] ?? "";
 
   const repoOptions = useMemo(() => {
-    const list = repos
+    const list: Array<{ path: string; label: string; status: RepoStatus["status"] | "custom" }> = repos
       .filter((r) => r.status !== "ERROR")
       .map((r) => ({ path: r.repo_path, label: r.repo, status: r.status }));
     if (form.repoPath && !list.some((r) => r.path === form.repoPath)) {
@@ -311,14 +338,24 @@ export function AgentRunsView({
         <div className="run-field">
           <span className="run-label">CLI</span>
           <div className="pill-group" role="radiogroup" aria-label="CLI">
-            {clis.map((c) => (
+            {clis.map((c, idx) => (
               <button
                 key={c.id}
                 type="button"
                 role="radio"
                 aria-checked={cliId === c.id}
+                tabIndex={cliId === c.id ? 0 : -1}
                 className={`filter-pill ${cliId === c.id ? "active" : ""}`}
                 onClick={() => set("cliId", c.id)}
+                onKeyDown={(e) =>
+                  handleRadioKeyDown(
+                    e,
+                    clis,
+                    idx,
+                    (item) => !item.installed,
+                    (item) => set("cliId", item.id)
+                  )
+                }
                 disabled={!c.installed}
                 title={c.installed ? c.exe_path ?? c.name : `${c.name} is not installed`}
               >
@@ -327,7 +364,7 @@ export function AgentRunsView({
             ))}
           </div>
           {cli?.installed && (
-            <div className={`run-auth ${signedOut ? "warn" : ""}`}>
+            <div className={`run-auth ${signedOut || authStatus?.state === "error" ? "warn" : ""}`}>
               <span className="run-auth-text">
                 {checkingAuth[cliId] && !authStatus
                   ? "Checking sign-in…"
@@ -335,6 +372,8 @@ export function AgentRunsView({
                   ? `Signed in${authStatus.detail ? ` ${authStatus.detail}` : ""}`
                   : signedOut
                   ? `${cli.name} is not signed in. Brain runs the CLI itself, so it needs its own login.`
+                  : authStatus?.state === "error"
+                  ? authStatus.detail || `Could not verify ${cli.name} sign-in status.`
                   : authStatus?.detail ||
                     `${cli.name} signs in on its first interactive start.`}
               </span>
@@ -390,14 +429,24 @@ export function AgentRunsView({
         <div className="run-field run-field-wide">
           <span className="run-label">Prompt</span>
           <div className="pill-group" role="radiogroup" aria-label="Prompt type">
-            {(["skill", "custom"] as const).map((m) => (
+            {PROMPT_MODES.map((m, idx) => (
               <button
                 key={m}
                 type="button"
                 role="radio"
                 aria-checked={form.mode === m}
+                tabIndex={form.mode === m ? 0 : -1}
                 className={`filter-pill ${form.mode === m ? "active" : ""}`}
                 onClick={() => set("mode", m)}
+                onKeyDown={(e) =>
+                  handleRadioKeyDown(
+                    e,
+                    PROMPT_MODES,
+                    idx,
+                    () => false,
+                    (item) => set("mode", item)
+                  )
+                }
               >
                 {m === "skill" ? "Brain skill" : "Custom prompt"}
               </button>
@@ -496,14 +545,24 @@ export function AgentRunsView({
         <div className="run-field run-field-wide">
           <span className="run-label">Permissions</span>
           <div className="pill-group" role="radiogroup" aria-label="Permissions">
-            {PERMISSIONS.map((p) => (
+            {PERMISSIONS.map((p, idx) => (
               <button
                 key={p.id}
                 type="button"
                 role="radio"
                 aria-checked={form.permission === p.id}
+                tabIndex={form.permission === p.id ? 0 : -1}
                 className={`filter-pill ${form.permission === p.id ? "active" : ""}`}
                 onClick={() => set("permission", p.id)}
+                onKeyDown={(e) =>
+                  handleRadioKeyDown(
+                    e,
+                    PERMISSIONS,
+                    idx,
+                    () => false,
+                    (item) => set("permission", item.id)
+                  )
+                }
                 title={p.hint}
               >
                 {p.label}
@@ -622,7 +681,7 @@ function SessionPanel({
   }, [s.lines.length]);
 
   return (
-    <div className="settings-card run-panel">
+    <div className="settings-card run-panel" role="tabpanel" aria-label={`${s.cli_name} run in ${s.repo_name}`}>
       <div className="run-panel-head">
         <div style={{ minWidth: 0 }}>
           <div className="run-panel-title">
@@ -638,7 +697,7 @@ function SessionPanel({
             <span>{s.model ?? "default model"}</span>
             <span>{s.effort ? `${s.effort} effort` : "default effort"}</span>
             <span>{PERMISSIONS.find((p) => p.id === s.permission)?.label}</span>
-            <span>{elapsed(s, now)}</span>
+            <span>{formatElapsed(s.started_at, now, s.ended_at)}</span>
             {s.turns > 1 && <span>{s.turns} turns</span>}
             {s.session_id && (
               <span className="selectable" title="Conversation id">

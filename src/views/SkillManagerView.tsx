@@ -49,22 +49,25 @@ export function SkillManagerView({
   }, [filtered, selectedKey]);
 
   const activeKey = activeSkill ? keyOf(activeSkill) : null;
-  const loadedKeyRef = useRef<string | null>(null);
+  const seededRef = useRef<{ key: string; content: string } | null>(null);
 
   useEffect(() => {
-    if (activeSkill && activeKey) {
-      const switched = loadedKeyRef.current !== activeKey;
-      const dirty = loadedKeyRef.current === activeKey && !sameText(draft, activeSkill.content);
-      setSelectedKey(activeKey);
-      if (switched || !dirty) {
-        setDraft(activeSkill.content);
-      }
-      loadedKeyRef.current = activeKey;
-    } else {
-      loadedKeyRef.current = null;
+    if (!activeSkill || !activeKey) {
+      seededRef.current = null;
       setDraft("");
+      return;
     }
-  }, [activeKey, activeSkill?.content]);
+    setSelectedKey(activeKey);
+    const prev = seededRef.current;
+    if (!prev || prev.key !== activeKey) {
+      setDraft(activeSkill.content);
+    } else {
+      setDraft((current) =>
+        sameText(current, prev.content) ? activeSkill.content : current
+      );
+    }
+    seededRef.current = { key: activeKey, content: activeSkill.content };
+  }, [activeKey, activeSkill]);
 
   const isDirty = activeSkill ? !sameText(draft, activeSkill.content) : false;
   useUnsavedGuard(
@@ -96,19 +99,7 @@ export function SkillManagerView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div
-        style={{
-          padding: "14px 20px",
-          borderBottom: "1px solid var(--border)",
-          background: "rgba(8, 8, 8, 0.84)",
-          backdropFilter: "blur(12px)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
+      <div className="view-header-bar" style={{ alignItems: "center", flexWrap: "wrap" }}>
         <div>
           <div className="page-eyebrow">AGENT UPLINKS // SKILL DISPATCH</div>
           <h1 className="page-title" style={{ fontSize: 16 }}>
@@ -119,8 +110,8 @@ export function SkillManagerView({
           </p>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <div className="pill-group" role="tablist" aria-label="Tool filter">
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div className="pill-group" role="group" aria-label="Tool filter">
             {(
               [
                 ["all", "All"],
@@ -133,10 +124,12 @@ export function SkillManagerView({
                 key={id}
                 type="button"
                 className={`filter-pill ${toolFilter === id ? "active" : ""}`}
-                role="tab"
-                aria-selected={toolFilter === id}
+                aria-pressed={toolFilter === id}
                 onClick={() => {
-                  if (id !== toolFilter && !confirmDiscard("skill-editor")) return;
+                  if (id === toolFilter) return;
+                  const wouldHideActive =
+                    id !== "all" && !!activeSkill && activeSkill.tool !== id;
+                  if (wouldHideActive && !confirmDiscard("skill-editor")) return;
                   setToolFilter(id);
                 }}
               >
@@ -152,7 +145,7 @@ export function SkillManagerView({
             disabled={installing}
           >
             <Hammer size={14} className={installing ? "spin" : ""} />
-            <span>{installing ? "Installing..." : "Compile & Install All"}</span>
+            <span>{installing ? "Deploying..." : "Compile & Deploy"}</span>
           </button>
         </div>
       </div>
@@ -293,7 +286,7 @@ export function SkillManagerView({
                   <span>
                     Direct edits to <code>gloria-init-brain/SKILL.md</code> are
                     overwritten on compile. Edit <code>brain/init.md</code> and run
-                    Compile &amp; Install.
+                    Compile &amp; Deploy.
                   </span>
                 </div>
               </div>
@@ -302,6 +295,7 @@ export function SkillManagerView({
             <div className="code-editor-wrap">
               <textarea
                 className="code-textarea"
+                aria-label={`Contents of ${activeSkill.tool_label}/${activeSkill.skill_name}`}
                 value={draft}
                 readOnly={activeSkill.is_generated}
                 onChange={(e) => setDraft(e.target.value)}

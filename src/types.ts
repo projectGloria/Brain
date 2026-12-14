@@ -51,7 +51,7 @@ export type GitignoreState = "MISSING" | "MATCHES" | "DIFFERS" | "NO TEMPLATE" |
 export interface RepoStatus {
   repo: string;
   repo_path: string;
-  status: RepoSyncStatus | string;
+  status: RepoSyncStatus;
   lines_count: number | null;
   lines_display: string;
   sync_marker: string;
@@ -64,7 +64,7 @@ export interface RepoStatus {
   is_git_repo: boolean;
   is_brain_repo: boolean;
   project_brain_in_sync: boolean;
-  gitignore_status: GitignoreState | string;
+  gitignore_status: GitignoreState;
 }
 
 export interface SyncResult {
@@ -135,15 +135,16 @@ export interface FingerprintPreview {
 }
 
 export type SkillSyncStatus = "SYNCED" | "OUT_OF_SYNC" | "NOT_INSTALLED";
+export type SkillTool = "claude-code" | "codex" | "antigravity";
 
 export interface SkillEntry {
-  tool: "claude-code" | "codex" | "antigravity" | string;
+  tool: SkillTool;
   tool_label: string;
   skill_name: string;
   is_generated: boolean;
   repo_path: string;
   installed_path: string;
-  status: SkillSyncStatus | string;
+  status: SkillSyncStatus;
   content: string;
 }
 
@@ -161,15 +162,6 @@ export interface GitignoreTemplate {
   line_count: number;
 }
 
-export interface GitignoreRepoStatus {
-  repo_path: string;
-  status: GitignoreState | string;
-  repo_line_count: number;
-  template_line_count: number;
-  missing_lines: string[];
-  extra_lines: string[];
-}
-
 export interface GitignoreApplyResult {
   repo_path: string;
   ok: boolean;
@@ -181,7 +173,7 @@ export interface CliConfigFile {
   key: string;
   label: string;
   path: string;
-  format: "json" | "toml" | "md" | string;
+  format: "json" | "toml" | "md";
   exists: boolean;
 }
 
@@ -192,7 +184,7 @@ export interface CliInfo {
   installed: boolean;
   version: string | null;
   exe_path: string | null;
-  source: "native" | "npm" | "winget" | "unknown" | string;
+  source: "native" | "npm" | "winget" | "unknown" | "-";
   winget_id: string;
   npm_package: string | null;
   config_dir: string;
@@ -266,8 +258,8 @@ export interface ModelCatalog {
 
 export interface CliAuthStatus {
   cli_id: string;
-  /** "unknown" when the CLI has no status command (Antigravity) or it could not be read. */
-  state: "signed_in" | "signed_out" | "unknown";
+  /** "unknown" when the CLI has no status command (Antigravity); "error" when detection failed. */
+  state: "signed_in" | "signed_out" | "unknown" | "error";
   detail: string | null;
 }
 
@@ -324,13 +316,13 @@ export interface AgentRunPreset {
   nonce: number;
 }
 
-export type DnaToolStatus = "NEW" | "IN_SYNC" | "OUTDATED" | "CUSTOM";
+export type DnaToolStatus = "NEW" | "IN_SYNC" | "OUTDATED" | "CUSTOM" | "MODIFIED";
 export type DnaProjectStatus = "MISSING" | "READY" | "OUTDATED" | "PARTIAL";
 
 export interface DnaToolPreview {
   file_name: string;
   description: string;
-  status: DnaToolStatus | string;
+  status: DnaToolStatus;
   content: string;
 }
 
@@ -342,7 +334,7 @@ export interface DnaProjectSummary {
   main_exe: string | null;
   has_gloria_toml: boolean;
   manifests: string[];
-  status: DnaProjectStatus | string;
+  status: DnaProjectStatus;
   existing_count: number;
   expected_count: number;
   custom_count: number;
@@ -388,7 +380,7 @@ export interface ReleasePreflight {
   dirty_files: string[];
   last_release: string | null;
   existing_tags: string[];
-  workflow_status: "ready" | "custom" | "missing" | string;
+  workflow_status: "ready" | "custom" | "missing";
   has_gloria_toml: boolean;
   is_gloria_setup: boolean;
   gh_available: boolean;
@@ -429,6 +421,7 @@ export interface ReleaseStepEvent {
   step_id: ReleaseStepId;
   status: ReleaseStepStatus;
   detail: string | null;
+  run_url?: string | null;
 }
 
 export interface ReleaseLogEvent {
@@ -466,6 +459,8 @@ export interface ReleaseStepState {
 }
 
 export interface ReleaseJob {
+  note: string | null;
+  run_local_check: boolean;
   run_id: string;
   repo_path: string;
   repo_name: string;

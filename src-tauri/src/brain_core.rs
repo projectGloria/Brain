@@ -42,6 +42,7 @@ pub struct ScanContext {
     pub src_dir: PathBuf,
     /// (lowercase name, normalized content) for each master rule, init excluded.
     pub master_files: Vec<(String, String)>,
+    pub read_errors: Vec<String>,
     pub brain_repo: Option<PathBuf>,
     pub gitignore_template: Option<String>,
 }
@@ -54,16 +55,23 @@ impl ScanContext {
         gitignore_template: Option<String>,
     ) -> Self {
         let src_dir = resolve_source_dir(master_dir, fallback_brain_dir);
-        let master_files = get_brain_files(&src_dir, None)
-            .into_iter()
-            .map(|f| {
-                let content = read_utf8(&f.path).map(|c| normalize_text(&c)).unwrap_or_default();
-                (f.name.to_ascii_lowercase(), content)
-            })
-            .collect();
+        let mut master_files = Vec::new();
+        let mut read_errors = Vec::new();
+        match try_get_brain_files(&src_dir, None) {
+            Ok(files) => {
+                for f in files {
+                    match read_utf8(&f.path) {
+                        Ok(c) => master_files.push((f.name.to_ascii_lowercase(), normalize_text(&c))),
+                        Err(e) => read_errors.push(e),
+                    }
+                }
+            }
+            Err(e) => read_errors.push(e),
+        }
         Self {
             src_dir,
             master_files,
+            read_errors,
             brain_repo: brain_repo.map(Path::to_path_buf),
             gitignore_template,
         }
@@ -161,12 +169,9 @@ pub fn write_utf8_no_bom(path: &Path, content: &str) -> Result<(), String> {
         }
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = PathBuf::from(format!(
-        "{}.brain-tmp-{}-{}",
-        path.to_string_lossy(),
-        std::process::id(),
-        seq
-    ));
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".brain-tmp-{}-{}", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
     fs::write(&tmp, content.as_bytes()).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Failed to write '{}': {e}", tmp.display())
@@ -177,15 +182,41 @@ pub fn write_utf8_no_bom(path: &Path, content: &str) -> Result<(), String> {
     })
 }
 
-/// A single path segment made only of `[A-Za-z0-9._-]`, not starting with `.` and
-/// without `..` — rejects separators, drive prefixes (`C:`) and reserved characters.
+/// Copies a regular file without following a symlink at `dest`.
+fn safe_copy_file(src: &Path, dest: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(dest)
+                .map_err(|e| format!("Failed to remove existing symlink '{}': {e}", dest.display()))?;
+        }
+    }
+    fs::copy(src, dest)
+        .map(|_| ())
+        .map_err(|e| format!("Failed to copy '{}' to '{}': {e}", src.display(), dest.display()))
+}
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// A single path segment made only of `[A-Za-z0-9._-]`, not starting with `.`,
+/// not ending with `.` or space, without `..`, and not a Windows reserved device name.
 pub fn is_safe_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && !name.contains("..")
-        && name
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.contains("..")
+        || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    !WINDOWS_RESERVED_NAMES.contains(&upper.as_str())
 }
 
 pub fn is_init_filename(name: &str) -> bool {
@@ -197,63 +228,81 @@ pub fn is_local_filename(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("local-")
 }
 
-pub fn get_brain_files(brain_dir: &Path, project_brain_dir: Option<&Path>) -> Vec<BrainFileEntry> {
+pub fn try_get_brain_files(
+    brain_dir: &Path,
+    project_brain_dir: Option<&Path>,
+) -> Result<Vec<BrainFileEntry>, String> {
     let mut map: BTreeMap<String, BrainFileEntry> = BTreeMap::new();
 
     if brain_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(brain_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
+        let entries = fs::read_dir(brain_dir)
+            .map_err(|e| format!("Failed to read '{}': {e}", brain_dir.display()))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| format!("Failed to read entry in '{}': {e}", brain_dir.display()))?;
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().ends_with(".md") || is_init_filename(name) {
+                continue;
+            }
+            map.insert(
+                name.to_ascii_lowercase(),
+                BrainFileEntry {
+                    name: name.to_string(),
+                    path,
+                },
+            );
+        }
+    }
+
+    if let Some(proj_dir) = project_brain_dir {
+        if proj_dir.is_dir() {
+            let entries = fs::read_dir(proj_dir)
+                .map_err(|e| format!("Failed to read '{}': {e}", proj_dir.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!("Failed to read entry in '{}': {e}", proj_dir.display())
+                })?;
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
                     continue;
                 }
+                let path = entry.path();
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 if !name.to_ascii_lowercase().ends_with(".md") || is_init_filename(name) {
                     continue;
                 }
-                map.insert(
-                    name.to_ascii_lowercase(),
-                    BrainFileEntry {
-                        name: name.to_string(),
-                        path,
-                    },
-                );
-            }
-        }
-    }
-
-    if let Some(proj_dir) = project_brain_dir {
-        if proj_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(proj_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_file() {
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if !name.to_ascii_lowercase().ends_with(".md") || is_init_filename(name) {
-                        continue;
-                    }
-                    let key = name.to_ascii_lowercase();
-                    if (!map.contains_key(&key) && is_local_filename(name)) || !brain_dir.is_dir() {
-                        map.insert(
-                            key,
-                            BrainFileEntry {
-                                name: name.to_string(),
-                                path,
-                            },
-                        );
-                    }
+                let key = name.to_ascii_lowercase();
+                if (!map.contains_key(&key) && is_local_filename(name)) || !brain_dir.is_dir() {
+                    map.insert(
+                        key,
+                        BrainFileEntry {
+                            name: name.to_string(),
+                            path,
+                        },
+                    );
                 }
             }
         }
     }
 
-    map.into_values().collect()
+    Ok(map.into_values().collect())
+}
+
+pub fn get_brain_files(brain_dir: &Path, project_brain_dir: Option<&Path>) -> Vec<BrainFileEntry> {
+    try_get_brain_files(brain_dir, project_brain_dir).unwrap_or_default()
 }
 
 pub fn compute_fingerprint_from_pairs(pairs: &[(String, String)]) -> String {
@@ -296,7 +345,7 @@ pub fn compute_brain_fingerprint(
     brain_dir: &Path,
     project_brain_dir: Option<&Path>,
 ) -> Result<String, String> {
-    let files = get_brain_files(brain_dir, project_brain_dir);
+    let files = try_get_brain_files(brain_dir, project_brain_dir)?;
     if files.is_empty() {
         return Ok("000000000000".to_string());
     }
@@ -322,26 +371,39 @@ pub fn detect_stubs(content: &str) -> Vec<String> {
         .collect()
 }
 
-/// Reads the `.md` files of `<repo>/.brain/` as (lowercase name, normalized content).
-fn read_project_brain(proj_brain: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(proj_brain) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.to_ascii_lowercase().ends_with(".md") {
-                continue;
-            }
-            let content = read_utf8(&p).map(|c| normalize_text(&c)).unwrap_or_default();
-            out.push((name.to_ascii_lowercase(), content));
+type ProjectRules = (Vec<(String, String)>, Vec<String>);
+
+/// Reads the `.md` files of `<repo>/.brain/` as `(lowercase name, normalized content)`
+/// along with the sorted list of local playbook filenames (`local-*.md`).
+fn read_project_brain(proj_brain: &Path) -> Result<ProjectRules, String> {
+    let mut files = Vec::new();
+    let mut local_playbooks = Vec::new();
+    let entries = fs::read_dir(proj_brain)
+        .map_err(|e| format!("Failed to read '{}': {e}", proj_brain.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("Failed to read entry in '{}': {e}", proj_brain.display()))?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
         }
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        if is_local_filename(name) {
+            local_playbooks.push(name.to_string());
+        }
+        let content = normalize_text(&read_utf8(&p)?);
+        files.push((name.to_ascii_lowercase(), content));
     }
-    out
+    local_playbooks.sort();
+    Ok((files, local_playbooks))
 }
 
 /// True when `.brain/` holds an identical copy of every master rule and no stale
@@ -382,25 +444,18 @@ pub fn check_repo_with(repo_path: &Path, ctx: &ScanContext) -> Result<RepoStatus
         .map(|br| same_path_ci(br, repo_path))
         .unwrap_or(false);
 
-    let project_files = if has_project_brain {
-        read_project_brain(&proj_brain)
-    } else {
-        Vec::new()
-    };
-
-    let mut local_playbooks: Vec<String> = Vec::new();
-    if has_project_brain {
-        if let Ok(entries) = fs::read_dir(&proj_brain) {
-            for e in entries.flatten() {
-                if let Some(name) = e.file_name().to_str() {
-                    if name.to_ascii_lowercase().ends_with(".md") && is_local_filename(name) {
-                        local_playbooks.push(name.to_string());
-                    }
-                }
-            }
-        }
-        local_playbooks.sort();
+    if !ctx.read_errors.is_empty() {
+        return Err(format!(
+            "Failed to read master brain files: {}",
+            ctx.read_errors.join("; ")
+        ));
     }
+
+    let (project_files, local_playbooks) = if has_project_brain {
+        read_project_brain(&proj_brain)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let expected_fp = if ctx.src_dir.is_dir() {
         let master_names: BTreeSet<&str> = ctx.master_files.iter().map(|(n, _)| n.as_str()).collect();
@@ -462,7 +517,9 @@ pub fn check_repo_with(repo_path: &Path, ctx: &ScanContext) -> Result<RepoStatus
     let mut drifted_files = Vec::new();
     if let Some(ref stored) = marker_repo {
         let entries = repo_hash_entries(repo_path);
-        if &combine_repo_hash(&entries) != stored {
+        if &combine_repo_hash(&entries) != stored
+            && !legacy_rules_current(stored, &entries, &agents_content, &ctx.src_dir, repo_path)?
+        {
             let previous = read_repo_state(&proj_brain);
             if previous.is_empty() {
                 drifted_files = entries.iter().map(|(n, _)| n.clone()).collect();
@@ -487,19 +544,18 @@ pub fn check_repo_with(repo_path: &Path, ctx: &ScanContext) -> Result<RepoStatus
     }
 
     let mut status;
-    let mut msg;
+    let mut parts: Vec<String> = Vec::new();
     match &marker_fp {
         None => {
             status = "NO MARKER".to_string();
-            msg = "Refresh due: no sync marker.".to_string();
+            parts.push("Refresh due: no sync marker.".to_string());
         }
         Some(fp) if fp != &expected_fp => {
             status = "BRAIN DRIFT".to_string();
-            msg = format!("Refresh due: brain rules changed ({fp} != {expected_fp}).");
+            parts.push(format!("Refresh due: brain rules changed ({fp} != {expected_fp})."));
         }
         Some(_) => {
             status = "UP TO DATE".to_string();
-            msg = "AGENTS.md is up to date.".to_string();
         }
     }
 
@@ -507,16 +563,22 @@ pub fn check_repo_with(repo_path: &Path, ctx: &ScanContext) -> Result<RepoStatus
         if status == "UP TO DATE" {
             status = "REPO DRIFT".to_string();
         }
-        msg.push_str(&format!(
-            " Refresh suggested: manifests or workflows changed since the last accepted sync ({}); re-run /gloria-init-brain (it ends with `brain sync --accept-repo`).",
+        parts.push(format!(
+            "Refresh suggested: manifests, workflows or project traits changed since the last accepted sync ({}); re-run /gloria-init-brain (it ends with `brain sync --accept-repo`).",
             drifted_files.join(", ")
         ));
     }
 
     if line_count > 120 {
         status = "OVER BUDGET".to_string();
-        msg.push_str(&format!(" Line budget exceeded ({line_count} / 120)."));
+        parts.push(format!("Line budget exceeded ({line_count} / 120)."));
     }
+
+    let msg = if parts.is_empty() {
+        "AGENTS.md is up to date.".to_string()
+    } else {
+        parts.join(" ")
+    };
 
     Ok(RepoStatus {
         repo: repo_name,
@@ -572,6 +634,79 @@ pub fn sync_project(
     sync_project_with(repo_path, master_dir, fallback_brain_dir, SyncOptions::default())
 }
 
+/// Resolves the Git directory to write `info/exclude` into safely.
+/// - For a normal `.git` directory (non-symlink), returns `<repo>/.git`.
+/// - For a `.git` file (`gitdir: ...`), resolves `gitdir`. If `<gitdir>/commondir`
+///   exists (a Git worktree), resolves `commondir` relative to `gitdir` and verifies
+///   both `gitdir/HEAD` and `commondir/HEAD` exist and `gitdir` lives under
+///   `<commondir>/worktrees/`. Otherwise rejects absolute paths or `..` escapes
+///   outside `repo_path`, and still requires `HEAD` to exist inside `gitdir`.
+pub(crate) fn resolve_git_dir_for_exclude(repo_path: &Path) -> Option<PathBuf> {
+    let git_entry = repo_path.join(".git");
+    let meta = fs::symlink_metadata(&git_entry).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.file_type().is_dir() {
+        return Some(git_entry);
+    }
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let content = read_utf8(&git_entry).ok()?;
+    let first_line = content.lines().find(|l| !l.trim().is_empty())?;
+    let raw_gitdir = first_line.trim().strip_prefix("gitdir:")?.trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(raw_gitdir);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        repo_path.join(raw_path)
+    };
+    let canon_gitdir = fs::canonicalize(&candidate).ok()?;
+    if !canon_gitdir.is_dir() || !canon_gitdir.join("HEAD").is_file() {
+        return None;
+    }
+
+    let commondir_file = canon_gitdir.join("commondir");
+    if commondir_file.is_file() {
+        let common_raw = read_utf8(&commondir_file).ok()?;
+        let common_line = common_raw.lines().find(|l| !l.trim().is_empty())?.trim();
+        let common_path = Path::new(common_line);
+        let common_candidate = if common_path.is_absolute() {
+            common_path.to_path_buf()
+        } else {
+            canon_gitdir.join(common_path)
+        };
+        let canon_common = fs::canonicalize(&common_candidate).ok()?;
+        let worktrees_dir = canon_common.join("worktrees");
+        if canon_common.is_dir()
+            && canon_common.join("HEAD").is_file()
+            && canon_gitdir
+                .parent()
+                .is_some_and(|p| same_path_ci(p, &worktrees_dir))
+        {
+            return Some(canon_common);
+        }
+        return None;
+    }
+
+    if raw_path.is_absolute()
+        || raw_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let canon_repo = fs::canonicalize(repo_path).ok()?;
+    if !canon_gitdir.starts_with(&canon_repo) {
+        return None;
+    }
+    Some(canon_gitdir)
+}
+
 /// Copies the master rules into `<repo>/.brain/`, git-excludes it and, when
 /// `AGENTS.md` exists, recompiles the Brain sections, rewrites the marker and
 /// makes sure `CLAUDE.md` imports `@AGENTS.md`. No AI involved.
@@ -596,82 +731,86 @@ pub fn sync_project_with(
         return Err(format!("No master brain found at {}", master_dir.display()));
     };
 
+    let master_files = try_get_brain_files(&src_dir, None)?;
+
     let proj_brain = repo_path.join(".brain");
     fs::create_dir_all(&proj_brain)
         .map_err(|e| format!("Failed to create '{}': {e}", proj_brain.display()))?;
 
-    let master_files = get_brain_files(&src_dir, None);
     let mut master_names = BTreeSet::new();
     let mut copied = Vec::new();
 
     for f in &master_files {
         master_names.insert(f.name.to_ascii_lowercase());
         let dest = proj_brain.join(&f.name);
-        fs::copy(&f.path, &dest)
-            .map_err(|e| format!("Failed to copy '{}' to '{}': {e}", f.path.display(), dest.display()))?;
+        safe_copy_file(&f.path, &dest)?;
         copied.push(f.name.clone());
     }
 
     let mut pruned = Vec::new();
-    if let Ok(entries) = fs::read_dir(&proj_brain) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.to_ascii_lowercase().ends_with(".md") {
-                continue;
-            }
-            let lower = name.to_ascii_lowercase();
-            if !master_names.contains(&lower) && !is_local_filename(name) {
-                fs::remove_file(&p)
-                    .map_err(|e| format!("Failed to prune '{}': {e}", p.display()))?;
-                pruned.push(name.to_string());
-            }
+    let entries = fs::read_dir(&proj_brain)
+        .map_err(|e| format!("Failed to read '{}': {e}", proj_brain.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("Failed to read entry in '{}': {e}", proj_brain.display()))?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() && !ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !master_names.contains(&lower) && !is_local_filename(name) {
+            fs::remove_file(&p)
+                .map_err(|e| format!("Failed to prune '{}': {e}", p.display()))?;
+            pruned.push(name.to_string());
         }
     }
 
-    let git_entry = repo_path.join(".git");
-    let resolved_git_dir = if git_entry.is_dir() {
-        Some(git_entry)
-    } else if git_entry.is_file() {
-        read_utf8(&git_entry)
-            .ok()
-            .and_then(|s| s.lines().next().map(str::to_string))
-            .and_then(|l| l.trim().strip_prefix("gitdir:").map(|p| repo_path.join(p.trim())))
-            .filter(|p| p.is_dir())
-    } else {
-        None
-    };
+    let resolved_git_dir = resolve_git_dir_for_exclude(repo_path);
     let mut git_excluded = false;
     if let Some(git_dir) = resolved_git_dir {
-        let exclude_path = git_dir.join("info").join("exclude");
-        let existing = if exclude_path.is_file() {
-            read_utf8(&exclude_path)?
-        } else {
-            String::new()
-        };
-        static EXCLUDE_RE: OnceLock<Regex> = OnceLock::new();
-        let exclude_re =
-            EXCLUDE_RE.get_or_init(|| Regex::new(r"(?m)^\s*\.brain/?\s*$").expect("valid exclude regex"));
-        if !exclude_re.is_match(&existing) {
-            let mut updated = existing;
-            if !updated.is_empty() && !updated.ends_with('\n') {
-                updated.push('\n');
+        let info_dir = git_dir.join("info");
+        let info_is_symlink = fs::symlink_metadata(&info_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let exclude_path = info_dir.join("exclude");
+        let exclude_is_symlink = fs::symlink_metadata(&exclude_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !info_is_symlink && !exclude_is_symlink {
+            let existing = if exclude_path.is_file() {
+                read_utf8(&exclude_path)?
+            } else {
+                String::new()
+            };
+            static EXCLUDE_RE: OnceLock<Regex> = OnceLock::new();
+            let exclude_re = EXCLUDE_RE
+                .get_or_init(|| Regex::new(r"(?m)^\s*\.brain/?\s*$").expect("valid exclude regex"));
+            if !exclude_re.is_match(&existing) {
+                let mut updated = existing;
+                if !updated.is_empty() && !updated.ends_with('\n') {
+                    updated.push('\n');
+                }
+                updated.push_str(".brain/\n");
+                write_utf8_no_bom(&exclude_path, &updated)?;
             }
-            updated.push_str(".brain/\n");
-            write_utf8_no_bom(&exclude_path, &updated)?;
+            git_excluded = true;
         }
-        git_excluded = true;
     }
 
     let fp = compute_brain_fingerprint(&src_dir, Some(&proj_brain))?;
 
     let agents_path = repo_path.join("AGENTS.md");
-    let entries = repo_hash_entries(repo_path);
+    let traits = crate::compile::detect_traits(repo_path);
+    let entries = repo_hash_entries_with_traits(repo_path, &traits);
     let mut repo_hash = combine_repo_hash(&entries);
     let mut agents_updated = false;
     let mut compile_report = None;
@@ -692,15 +831,12 @@ pub fn sync_project_with(
         }
         marker = format!("<!-- brain-sync: {fp} repo: {repo_hash} -->");
 
-        let rules: Vec<crate::compile::RuleFile> = get_brain_files(&src_dir, Some(&proj_brain))
-            .into_iter()
-            .filter_map(|f| {
-                read_utf8(&f.path)
-                    .ok()
-                    .map(|raw| crate::compile::parse_rule(&f.name, &raw))
-            })
-            .collect();
-        let traits = crate::compile::detect_traits(repo_path);
+        let brain_files = try_get_brain_files(&src_dir, Some(&proj_brain))?;
+        let mut rules = Vec::with_capacity(brain_files.len());
+        for f in brain_files {
+            let raw = read_utf8(&f.path)?;
+            rules.push(crate::compile::parse_rule(&f.name, &raw));
+        }
         let mut report = crate::compile::CompileReport::default();
         let compiled =
             crate::compile::compile_agents_text(&original, &rules, &traits, &marker, &mut report);
@@ -787,7 +923,14 @@ const JSON_IGNORED_KEYS: &[&str] = &[
     "optionalDependencies",
 ];
 
-const TOML_IGNORED_KEYS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies", "target"];
+const TOML_IGNORED_KEYS: &[&str] = &[
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+    "optional-dependencies",
+    "dependency-groups",
+    "target",
+];
 
 fn sha12(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
@@ -799,6 +942,34 @@ fn strip_toml_noise(table: &mut toml::Table) {
     for k in TOML_IGNORED_KEYS {
         table.remove(*k);
     }
+}
+
+fn strip_go_mod_requires(norm: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_require_block = false;
+    for line in norm.lines() {
+        let trimmed = line.trim();
+        if in_require_block {
+            if trimmed == ")" || trimmed.starts_with(')') {
+                in_require_block = false;
+            }
+            continue;
+        }
+        if let Some(after) = trimmed.strip_prefix("require") {
+            let after_ws = after.trim_start();
+            if after_ws.starts_with('(') {
+                if !after_ws.contains(')') {
+                    in_require_block = true;
+                }
+                continue;
+            }
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                continue;
+            }
+        }
+        out.push(line);
+    }
+    out.join("\n")
 }
 
 /// Canonical text of a watched file: versions and dependency lists are dropped so
@@ -817,24 +988,39 @@ fn canonical_repo_file(rel: &str, raw: &str) -> String {
     } else if lower.ends_with(".toml") {
         if let Ok(mut table) = norm.parse::<toml::Table>() {
             strip_toml_noise(&mut table);
-            for (_, v) in table.iter_mut() {
+            for (k, v) in table.iter_mut() {
                 if let toml::Value::Table(sub) = v {
                     strip_toml_noise(sub);
                     if let Some(toml::Value::Table(pkg)) = sub.get_mut("package") {
                         pkg.remove("version");
+                    }
+                    if k == "tool" {
+                        if let Some(toml::Value::Table(poetry)) = sub.get_mut("poetry") {
+                            strip_toml_noise(poetry);
+                            poetry.remove("group");
+                        }
                     }
                 }
             }
             let sorted: BTreeMap<String, toml::Value> = table.into_iter().collect();
             return toml::to_string(&sorted).unwrap_or(norm);
         }
+    } else if lower == "go.mod" || lower.ends_with("/go.mod") {
+        return strip_go_mod_requires(&norm);
     }
     norm
 }
 
 /// `(relative path, 12-hex content hash)` for every watched file that exists, sorted.
 pub fn repo_hash_entries(repo: &Path) -> Vec<(String, String)> {
+    repo_hash_entries_with_traits(repo, &crate::compile::detect_traits(repo))
+}
+
+fn repo_hash_entries_with_traits(repo: &Path, traits: &std::collections::BTreeSet<String>) -> Vec<(String, String)> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
+    // Dependency versions are ignored, but dependencies can change which rules apply.
+    let signature = traits.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+    out.insert("project traits".to_string(), sha12(&signature));
     for rel in REPO_WATCH_FILES {
         let p = repo.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if !p.is_file() {
@@ -872,6 +1058,26 @@ pub fn combine_repo_hash(entries: &[(String, String)]) -> String {
     sha12(&buf)
 }
 
+// A pre-traits marker can still be current. Compare its compiled rules until the
+// next accepted sync upgrades the marker, without accepting unrelated file drift.
+fn legacy_rules_current(
+    stored: &str, entries: &[(String, String)], agents: &str, source: &Path, repo: &Path,
+) -> Result<bool, String> {
+    let old: Vec<_> = entries.iter().filter(|(name, _)| name != "project traits").cloned().collect();
+    if combine_repo_hash(&old) != stored {
+        return Ok(false);
+    }
+    let marker = agents.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+    let mut rules = Vec::new();
+    for file in try_get_brain_files(source, Some(&repo.join(".brain")))? {
+        rules.push(crate::compile::parse_rule(&file.name, &read_utf8(&file.path)?));
+    }
+    let compiled = crate::compile::compile_agents_text(
+        agents, &rules, &crate::compile::detect_traits(repo), marker, &mut Default::default(),
+    );
+    Ok(normalize_text(&compiled) == normalize_text(agents))
+}
+
 pub fn compute_repo_hash(repo: &Path) -> String {
     combine_repo_hash(&repo_hash_entries(repo))
 }
@@ -906,61 +1112,79 @@ pub fn install_brain(repo_root: Option<&Path>, master_dir: &Path) -> Result<Inst
         return Err("Brain repository path is not configured and ~/.brain does not exist.".to_string());
     };
 
+    let source_entries = fs::read_dir(&source_brain_dir)
+        .map_err(|e| format!("Failed to read source brain '{}': {e}", source_brain_dir.display()))?;
+
+    let mut source_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in source_entries {
+        let entry = entry.map_err(|e| {
+            format!("Failed to read entry in '{}': {e}", source_brain_dir.display())
+        })?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        source_files.push((name.to_string(), p));
+    }
+
     fs::create_dir_all(master_dir)
         .map_err(|e| format!("Failed to create '{}': {e}", master_dir.display()))?;
 
     let mut source_names = BTreeSet::new();
     let mut master_files_count = 0usize;
-    if let Ok(entries) = fs::read_dir(&source_brain_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.to_ascii_lowercase().ends_with(".md") {
-                continue;
-            }
-            source_names.insert(name.to_ascii_lowercase());
-            let dest = master_dir.join(name);
-            if !same_path_ci(&p, &dest) {
-                fs::copy(&p, &dest)
-                    .map_err(|e| format!("Failed to mirror '{}': {e}", p.display()))?;
-            }
-            master_files_count += 1;
+    for (name, p) in &source_files {
+        source_names.insert(name.to_ascii_lowercase());
+        let dest = master_dir.join(name);
+        if !same_path_ci(p, &dest) {
+            safe_copy_file(p, &dest)?;
         }
+        master_files_count += 1;
     }
 
     let mut pruned_master = Vec::new();
-    if let Ok(entries) = fs::read_dir(master_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.to_ascii_lowercase().ends_with(".md") {
-                continue;
-            }
-            let lower = name.to_ascii_lowercase();
-            if !source_names.contains(&lower) && !is_local_filename(name) {
-                fs::remove_file(&p)
-                    .map_err(|e| format!("Failed to prune master '{}': {e}", p.display()))?;
-                pruned_master.push(name.to_string());
-            }
+    let master_entries = fs::read_dir(master_dir)
+        .map_err(|e| format!("Failed to read master dir '{}': {e}", master_dir.display()))?;
+    for entry in master_entries {
+        let entry = entry
+            .map_err(|e| format!("Failed to read entry in '{}': {e}", master_dir.display()))?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() && !ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !source_names.contains(&lower) && !is_local_filename(name) {
+            fs::remove_file(&p)
+                .map_err(|e| format!("Failed to prune master '{}': {e}", p.display()))?;
+            pruned_master.push(name.to_string());
         }
     }
 
     if let Some(root) = repo_root {
         let bat_src = root.join("install-brain.bat");
         let bat_dst = master_dir.join("install-brain.bat");
-        if bat_src.is_file() && !same_path_ci(&bat_src, &bat_dst) {
-            fs::copy(&bat_src, &bat_dst)
-                .map_err(|e| format!("Failed to copy install-brain.bat to master: {e}"))?;
+        let is_regular_bat = fs::symlink_metadata(&bat_src)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if is_regular_bat && !same_path_ci(&bat_src, &bat_dst) {
+            safe_copy_file(&bat_src, &bat_dst)?;
         }
     }
 
@@ -975,7 +1199,7 @@ pub fn install_brain(repo_root: Option<&Path>, master_dir: &Path) -> Result<Inst
 
     let fp = compute_brain_fingerprint(master_dir, None)?;
     let mut stub_files = Vec::new();
-    for f in get_brain_files(master_dir, None) {
+    for f in try_get_brain_files(master_dir, None)? {
         if let Ok(content) = read_utf8(&f.path) {
             if !detect_stubs(&content).is_empty() {
                 stub_files.push(f.name);
@@ -1009,7 +1233,8 @@ pub fn write_brain_cmd_shim(master_dir: &Path) -> Option<String> {
         return None;
     }
     let shim = master_dir.join("brain.cmd");
-    let body = format!("@echo off\r\n\"{}\" %*\r\n", exe.display());
+    let escaped_exe = exe.display().to_string().replace('%', "%%");
+    let body = format!("@echo off\r\n\"{escaped_exe}\" %*\r\n");
     if read_utf8(&shim).ok().as_deref() != Some(body.as_str()) {
         write_utf8_no_bom(&shim, &body).ok()?;
     }
@@ -1028,11 +1253,14 @@ pub fn remove_legacy_skill() -> Result<bool, String> {
     Ok(removed)
 }
 
-/// Comparable form of a path: `/` becomes `\`, existing paths are canonicalized
+/// Comparable form of a path: on Windows `/` becomes `\`, existing paths are canonicalized
 /// (without the `\\?\` prefix) and trailing separators are trimmed.
 pub fn normalize_path(p: &Path) -> String {
     let base = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
     let s = base.to_string_lossy().replace('/', "\\");
+    #[cfg(not(windows))]
+    let s = base.to_string_lossy().into_owned();
     let owned_unc;
     let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         owned_unc = format!(r"\\{rest}");
@@ -1040,13 +1268,29 @@ pub fn normalize_path(p: &Path) -> String {
     } else {
         s.strip_prefix(r"\\?\").unwrap_or(&s)
     };
-    let trimmed = s.trim_end_matches('\\');
-    if trimmed.ends_with(':') {
-        format!("{trimmed}\\")
-    } else if trimmed.is_empty() && s.starts_with('\\') {
-        r"\".to_string()
-    } else {
-        trimmed.to_string()
+    #[cfg(windows)]
+    {
+        let trimmed = s.trim_end_matches('\\');
+        if trimmed.ends_with(':') {
+            format!("{trimmed}\\")
+        } else if trimmed.is_empty() && s.starts_with('\\') {
+            r"\".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        if trimmed.ends_with(':') {
+            format!("{trimmed}\\")
+        } else if trimmed.is_empty() && s.starts_with('/') {
+            "/".to_string()
+        } else if trimmed.is_empty() && s.starts_with('\\') {
+            r"\".to_string()
+        } else {
+            trimmed.to_string()
+        }
     }
 }
 
@@ -1067,6 +1311,42 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("brain_test_{label}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn legacy_markers_check_rules_without_forcing_every_repo_to_refresh() {
+        let dir = make_temp_dir("legacy-traits");
+        let master = dir.join("master");
+        fs::create_dir_all(&master).unwrap();
+        fs::write(master.join("ui.md"), "---\napply_when: web-ui\n---\n- **Web:** Use themed controls.\n").unwrap();
+        fs::write(dir.join("AGENTS.md"), "# Demo\n").unwrap();
+        fs::write(dir.join("package.json"), "{}").unwrap();
+        sync_project(&dir, &master, None).unwrap();
+        let mut entries = repo_hash_entries(&dir);
+        let current = combine_repo_hash(&entries);
+        entries.retain(|(n, _)| n != "project traits");
+        let path = dir.join("AGENTS.md");
+        let old = read_utf8(&path).unwrap().replace(&current, &combine_repo_hash(&entries));
+        fs::write(&path, old).unwrap();
+        let ctx = ScanContext::new(&master, None, None, None);
+        assert_eq!(check_repo_with(&dir, &ctx).unwrap().status, "UP TO DATE");
+        fs::write(dir.join("package.json"), r#"{"dependencies":{"react":"18"}}"#).unwrap();
+        assert_eq!(check_repo_with(&dir, &ctx).unwrap().status, "REPO DRIFT");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dependency_changes_only_trigger_drift_when_traits_change() {
+        let dir = make_temp_dir("trait-drift");
+        let manifest = dir.join("package.json");
+        std::fs::write(&manifest, "{}").unwrap();
+        let baseline = compute_repo_hash(&dir);
+        std::fs::write(&manifest, r#"{"dependencies":{"react":"18"}}"#).unwrap();
+        let web = compute_repo_hash(&dir);
+        assert_ne!(baseline, web);
+        std::fs::write(&manifest, r#"{"dependencies":{"react":"19"}}"#).unwrap();
+        assert_eq!(web, compute_repo_hash(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1183,5 +1463,35 @@ mod tests {
             Some(("abcdef123456".to_string(), None))
         );
         assert_eq!(parse_marker("no marker here"), None);
+    }
+
+    #[test]
+    fn is_safe_file_name_rejects_reserved_names_and_trailing_dots() {
+        assert!(!is_safe_file_name("CON"));
+        assert!(!is_safe_file_name("con.md"));
+        assert!(!is_safe_file_name("NUL.txt"));
+        assert!(!is_safe_file_name("com1.md"));
+        assert!(!is_safe_file_name("LPT9.md"));
+        assert!(!is_safe_file_name("foo."));
+        assert!(!is_safe_file_name("foo "));
+        assert!(is_safe_file_name("console.md"));
+        assert!(is_safe_file_name("workflow-1.md"));
+    }
+
+    #[test]
+    fn canonical_repo_file_ignores_poetry_groups_and_go_mod_requires() {
+        let py1 = "[project]\nname = \"a\"\nversion = \"1.0\"\noptional-dependencies = { dev = [\"pytest\"] }\n[dependency-groups]\ndev = [\"ruff\"]\n[tool.poetry.dependencies]\npython = \"^3.11\"\n";
+        let py2 = "[project]\nname = \"a\"\nversion = \"2.0\"\n[tool.poetry.dependencies]\npython = \"^3.12\"\n";
+        assert_eq!(
+            canonical_repo_file("pyproject.toml", py1),
+            canonical_repo_file("pyproject.toml", py2)
+        );
+
+        let go1 = "module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/a/b v1.0.0\n)\n";
+        let go2 = "module example.com/app\n\ngo 1.22\n\nrequire github.com/c/d v2.0.0\n";
+        assert_eq!(
+            canonical_repo_file("go.mod", go1),
+            canonical_repo_file("go.mod", go2)
+        );
     }
 }

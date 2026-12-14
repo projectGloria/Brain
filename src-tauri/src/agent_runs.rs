@@ -24,6 +24,9 @@ pub const EVENT_EXIT: &str = "agent-run-exit";
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(40);
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_LINE_BYTES: usize = 256 * 1024;
+const SHRINK_THRESHOLD_BYTES: usize = 65_536;
+const SHRINK_TARGET_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentRunRequest {
@@ -408,6 +411,41 @@ fn emit_line(app: &AppHandle, run_id: &str, stream: &'static str, text: String) 
     let _ = app.emit(EVENT_OUTPUT, OutputEvent { run_id, stream, text });
 }
 
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let (consumed, found_nl) = {
+            let available = match reader.fill_buf() {
+                Ok(b) => b,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if available.is_empty() {
+                return Ok(total);
+            }
+            let (slice, found_nl) = match available.iter().position(|&b| b == b'\n') {
+                Some(i) => (&available[..=i], true),
+                None => (available, false),
+            };
+            if buf.len() < max_bytes {
+                let take = slice.len().min(max_bytes - buf.len());
+                buf.extend_from_slice(&slice[..take]);
+            }
+            (slice.len(), found_nl)
+        };
+        reader.consume(consumed);
+        total += consumed;
+        if found_nl {
+            return Ok(total);
+        }
+    }
+}
+
 fn pump<R: Read + Send + 'static>(
     app: AppHandle,
     run_id: String,
@@ -420,8 +458,11 @@ fn pump<R: Read + Send + 'static>(
         let mut reader = BufReader::new(pipe);
         let mut buf = Vec::new();
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
+            if buf.capacity() > SHRINK_THRESHOLD_BYTES {
+                buf.clear();
+                buf.shrink_to(SHRINK_TARGET_BYTES);
+            }
+            match read_line_capped(&mut reader, &mut buf, MAX_LINE_BYTES) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
@@ -435,13 +476,14 @@ fn pump<R: Read + Send + 'static>(
                 }
                 continue;
             }
-            if cli_id == "codex" && !session_known.load(Ordering::Relaxed) {
+            if cli_id == "codex" && !session_known.load(Ordering::Acquire) {
                 if let Some(c) = codex_session_re().captures(&line) {
-                    session_known.store(true, Ordering::Relaxed);
-                    let _ = app.emit(
-                        EVENT_SESSION,
-                        SessionEvent { run_id: &run_id, session_id: c[1].to_string() },
-                    );
+                    if !session_known.swap(true, Ordering::AcqRel) {
+                        let _ = app.emit(
+                            EVENT_SESSION,
+                            SessionEvent { run_id: &run_id, session_id: c[1].to_string() },
+                        );
+                    }
                 }
             }
             for l in line.split('\n') {
@@ -459,6 +501,12 @@ pub fn start(app: AppHandle, req: AgentRunRequest) -> Result<AgentRunStarted, St
     if !repo.is_dir() {
         return Err(format!("Repository folder '{}' does not exist.", repo.display()));
     }
+    {
+        let map = running().lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&req.run_id) {
+            return Err(format!("Agent run '{}' is already running.", req.run_id));
+        }
+    }
     let program = clis::executable_for(&req.cli_id)?;
     let via_script = is_script(&program);
     let built = build_args(&req, via_script, &new_uuid())?;
@@ -474,7 +522,13 @@ pub fn start(app: AppHandle, req: AgentRunRequest) -> Result<AgentRunStarted, St
         .map_err(|e| format!("Failed to start '{}': {e}", program.display()))?;
 
     let cancelled = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = running().lock() {
+    {
+        let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&req.run_id) {
+            let _ = clis::kill_tree(child.id());
+            let _ = child.wait();
+            return Err(format!("Agent run '{}' is already running.", req.run_id));
+        }
         map.insert(
             req.run_id.clone(),
             RunHandle { pid: child.id(), cancelled: cancelled.clone() },
@@ -508,9 +562,10 @@ pub fn start(app: AppHandle, req: AgentRunRequest) -> Result<AgentRunStarted, St
         for t in [out_t, err_t].into_iter().flatten() {
             let _ = t.join();
         }
-        if let Ok(mut map) = running().lock() {
-            map.remove(&run_id);
-        }
+        running()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&run_id);
         let (exit_code, error) = match status {
             Ok(s) => (s.code(), None),
             Err(e) => (None, Some(format!("Failed waiting for the process: {e}"))),
@@ -532,7 +587,7 @@ pub fn start(app: AppHandle, req: AgentRunRequest) -> Result<AgentRunStarted, St
 /// Stops a run and every process it started (agents spawn shells and tools).
 pub fn cancel(run_id: &str) -> Result<bool, String> {
     let pid = {
-        let map = running().lock().map_err(|_| "Run table is poisoned.".to_string())?;
+        let map = running().lock().unwrap_or_else(|e| e.into_inner());
         match map.get(run_id) {
             Some(h) => {
                 h.cancelled.store(true, Ordering::Relaxed);
@@ -547,17 +602,15 @@ pub fn cancel(run_id: &str) -> Result<bool, String> {
 
 /// Stops every run; called when the app closes so no agent keeps editing in the background.
 pub fn cancel_all() {
-    let pids: Vec<u32> = running()
-        .lock()
-        .map(|m| {
-            m.values()
-                .map(|h| {
-                    h.cancelled.store(true, Ordering::Relaxed);
-                    h.pid
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let pids: Vec<u32> = {
+        let map = running().lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .map(|h| {
+                h.cancelled.store(true, Ordering::Relaxed);
+                h.pid
+            })
+            .collect()
+    };
     for pid in pids {
         let _ = clis::kill_tree(pid);
     }
@@ -706,11 +759,10 @@ fn antigravity_catalog() -> ModelCatalog {
 /// Models and effort levels the UI offers for a CLI (cached for 30 minutes unless `force`).
 pub fn model_catalog(cli_id: &str, force: bool) -> Result<ModelCatalog, String> {
     if !force {
-        if let Ok(cache) = models_cache().lock() {
-            if let Some((at, hit)) = cache.get(cli_id) {
-                if at.elapsed() < MODELS_CACHE_TTL {
-                    return Ok(hit.clone());
-                }
+        let cache = models_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, hit)) = cache.get(cli_id) {
+            if at.elapsed() < MODELS_CACHE_TTL {
+                return Ok(hit.clone());
             }
         }
     }
@@ -721,9 +773,8 @@ pub fn model_catalog(cli_id: &str, force: bool) -> Result<ModelCatalog, String> 
         other => return Err(format!("Unknown CLI '{other}'.")),
     };
     if catalog.error.is_none() {
-        if let Ok(mut cache) = models_cache().lock() {
-            cache.insert(cli_id.to_string(), (Instant::now(), catalog.clone()));
-        }
+        let mut cache = models_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(cli_id.to_string(), (Instant::now(), catalog.clone()));
     }
     Ok(catalog)
 }
@@ -747,18 +798,64 @@ fn auth(cli_id: &str, state: &str, detail: Option<String>) -> AuthStatus {
     }
 }
 
-/// Reads `claude auth status` (JSON with `loggedIn` and `authMethod`).
+/// Reads `claude auth status` (JSON with `loggedIn` and `authMethod`), safely ignoring
+/// surrounding warning lines that may themselves contain `{` or `}`.
 fn parse_claude_auth(stdout: &str) -> Option<(bool, Option<String>)> {
-    let start = stdout.find('{')?;
-    let end = stdout.rfind('}')?;
-    let v: serde_json::Value = serde_json::from_str(stdout.get(start..=end)?).ok()?;
-    let logged_in = v.get("loggedIn")?.as_bool()?;
-    let method = v
-        .get("authMethod")
-        .and_then(|m| m.as_str())
-        .filter(|m| !m.is_empty() && *m != "none")
-        .map(|m| format!("via {m}"));
-    Some((logged_in, method))
+    let extract = |v: &serde_json::Value| -> Option<(bool, Option<String>)> {
+        let logged_in = v.get("loggedIn")?.as_bool()?;
+        let method = v
+            .get("authMethod")
+            .and_then(|m| m.as_str())
+            .filter(|m| !m.is_empty() && *m != "none")
+            .map(|m| format!("via {m}"));
+        Some((logged_in, method))
+    };
+    for (idx, ch) in stdout.char_indices() {
+        if ch != '{' {
+            continue;
+        }
+        let mut stream =
+            serde_json::Deserializer::from_str(&stdout[idx..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(v)) = stream.next() {
+            if let Some(parsed) = extract(&v) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn classify_codex_auth(code: Option<i32>, stdout: &str, stderr: &str) -> (&'static str, Option<String>) {
+    let text = format!("{stdout}\n{stderr}");
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string);
+    let lower = text.to_ascii_lowercase();
+    let explicitly_signed_out = lower.contains("not logged in")
+        || lower.contains("logged out")
+        || lower.contains("not authenticated")
+        || lower.contains("not signed in")
+        || lower.contains("login required");
+
+    if code == Some(0) {
+        if explicitly_signed_out {
+            ("signed_out", None)
+        } else {
+            ("signed_in", first)
+        }
+    } else if explicitly_signed_out {
+        ("signed_out", None)
+    } else {
+        let detail = first.or_else(|| {
+            Some(match code {
+                Some(c) => format!("codex login status failed (exit {c})."),
+                None => "codex login status terminated unexpectedly.".to_string(),
+            })
+        });
+        ("unknown", detail)
+    }
 }
 
 pub fn auth_status(cli_id: &str) -> Result<AuthStatus, String> {
@@ -782,18 +879,19 @@ pub fn auth_status(cli_id: &str) -> Result<AuthStatus, String> {
             })
         }
         "codex" => {
-            let (code, stdout, stderr, timed_out) =
-                clis::run_capture_pub(&program, &["login", "status"], AUTH_TIMEOUT)?;
+            let (code, stdout, stderr, timed_out) = match clis::run_capture_pub(
+                &program,
+                &["login", "status"],
+                AUTH_TIMEOUT,
+            ) {
+                Ok(res) => res,
+                Err(e) => return Ok(auth(cli_id, "unknown", Some(e))),
+            };
             if timed_out {
                 return Ok(auth(cli_id, "unknown", Some("codex login status timed out.".into())));
             }
-            let text = format!("{stdout}\n{stderr}");
-            let first = text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
-            Ok(if code == Some(0) {
-                auth(cli_id, "signed_in", first)
-            } else {
-                auth(cli_id, "signed_out", None)
-            })
+            let (state, detail) = classify_codex_auth(code, &stdout, &stderr);
+            Ok(auth(cli_id, state, detail))
         }
         // Antigravity CLI has no status command; it signs in on its first interactive start.
         "antigravity" => Ok(auth(cli_id, "unknown", None)),
@@ -972,11 +1070,31 @@ mod tests {
     fn claude_auth_status_is_parsed() {
         let out = r#"{ "loggedIn": false, "authMethod": "none", "apiProvider": "firstParty" }"#;
         assert_eq!(parse_claude_auth(out), Some((false, None)));
-        let out = "warning
-{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}
-";
+        let out = "warning: {ignored}\n{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}\nnote: {also ignored}\n";
         assert_eq!(parse_claude_auth(out), Some((true, Some("via claude.ai".into()))));
         assert_eq!(parse_claude_auth("Not logged in"), None);
+    }
+
+    #[test]
+    fn codex_auth_distinguishes_signed_out_from_crash() {
+        assert_eq!(classify_codex_auth(Some(0), "Logged in using ChatGPT", "").0, "signed_in");
+        assert_eq!(classify_codex_auth(Some(1), "", "Not logged in").0, "signed_out");
+        let (state, detail) = classify_codex_auth(Some(9009), "", "'codex' is not recognized");
+        assert_eq!(state, "unknown");
+        assert!(detail.unwrap().contains("not recognized"));
+        assert_eq!(classify_codex_auth(None, "", "").0, "unknown");
+    }
+
+    #[test]
+    fn read_line_capped_truncates_overlong_lines_and_keeps_next_line() {
+        let data = b"abcdefghij\nnext\n";
+        let mut reader = BufReader::new(&data[..]);
+        let mut buf = Vec::new();
+        assert_eq!(read_line_capped(&mut reader, &mut buf, 4).unwrap(), 11);
+        assert_eq!(buf, b"abcd");
+        assert_eq!(read_line_capped(&mut reader, &mut buf, 4).unwrap(), 5);
+        assert_eq!(buf, b"next");
+        assert_eq!(read_line_capped(&mut reader, &mut buf, 4).unwrap(), 0);
     }
 
     #[test]

@@ -18,7 +18,7 @@ Create or refresh `AGENTS.md` for the current repo. User arguments: `check`, `le
 1. **Check:** run `brain check .` and print its line. For `check`, stop here.
    - `BRAIN DRIFT` alone: run `brain sync`, show the result, and stop. No AI work needed.
    - `REPO DRIFT`, `NO MARKER`, `NO AGENTS.MD`, `OVER BUDGET`: continue.
-2. **Learn (`learn <rule>`):** decide global (`~/.brain/<file>.md` and the Brain repo's `brain/<file>.md`) or repo-specific (`## Repo Guardrails & Gotchas`). Ask one question if unclear. Stage the edit, then go to step 5.
+2. **Learn (`learn <rule>`):** decide global (`~/.brain/<file>.md` and the Brain repo's `brain/<file>.md`, followed by `brain install` at apply time) or repo-specific (`## Repo Guardrails & Gotchas`). Ask one question if unclear. Stage the edit, then go to step 5.
 3. **Inspect (read-only):**
    - Manifests up to 2 levels deep (`package.json`, `Cargo.toml`, `src-tauri/tauri.conf.json`, `gloria.toml`, `pyproject.toml`, `*.csproj`, `go.mod`, `Makefile`) and `.github/workflows/*.yml`: exact run/test/lint/build commands and every version file.
    - 4–8 key entry points and layer boundaries.

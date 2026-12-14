@@ -2,18 +2,29 @@
 setlocal
 set "GLORIA_TOOL_DIR=%~dp0"
 set "GLORIA_SELF=%~f0"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$lines = [System.IO.File]::ReadAllLines($env:GLORIA_SELF, [System.Text.Encoding]::UTF8); $idx = [Array]::IndexOf($lines, '# --- POWERSHELL_START ---'); $code = ($lines[($idx+1)..($lines.Length-1)] -join \"`n\"); & ([scriptblock]::Create($code)) @args" -- %*
+set "GLORIA_PS1="
+for /f "usebackq delims=" %%T in (`powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$l=[System.IO.File]::ReadAllLines($env:GLORIA_SELF,[System.Text.Encoding]::UTF8);$i=[Array]::IndexOf($l,'# --- POWERSHELL_START ---');if($i -lt 0 -or ($i+1) -ge $l.Length){exit 1};$t=Join-Path ([System.IO.Path]::GetTempPath()) ('gloria-tool-'+[Guid]::NewGuid().ToString('N')+'.ps1');[System.IO.File]::WriteAllLines($t,$l[($i+1)..($l.Length-1)],[System.Text.UTF8Encoding]::new($false));Write-Output $t"`) do set "GLORIA_PS1=%%T"
+if not defined GLORIA_PS1 (
+	echo [gloriaTools] Failed to initialize script runner.
+	exit /b 1
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%GLORIA_PS1%" %*
 set "EXIT_CODE=%ERRORLEVEL%"
-if "%EXIT_CODE%" NEQ "0" (
+if exist "%GLORIA_PS1%" del /f /q "%GLORIA_PS1%" >nul 2>&1
+if not "%EXIT_CODE%"=="0" (
 	echo.
 	echo [gloriaTools] Command failed with exit code %EXIT_CODE%.
-	echo %CMDCMDLINE% | findstr /I /C:"%~nx0" >nul && (
-		if /I "%CI%" NEQ "true" pause
+	if /I not "%CI%"=="true" if not defined GLORIA_NESTED (
+		setlocal EnableDelayedExpansion
+		set "_gcmd=!CMDCMDLINE!"
+		if not "!_gcmd:%~nx0=!"=="!_gcmd!" pause
+		endlocal
 	)
 )
 exit /b %EXIT_CODE%
 # --- POWERSHELL_START ---
 # Description: Run pre-flight build, tests, lint, version manifest sync, and repo checks
+# gloria-dna-hash: 2ac223f3c2c8
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $env:GLORIA_TOOL_DIR.TrimEnd('\', '/')
 Set-Location -LiteralPath $RepoRoot
@@ -43,8 +54,11 @@ Invoke-Step 'Version manifest sync' {
 	$versions = [ordered]@{}
 	if (Test-Path -LiteralPath 'package.json') { $versions['package.json'] = (Get-Content -Raw -LiteralPath 'package.json' -Encoding UTF8 | ConvertFrom-Json).version }
 	if (Test-Path -LiteralPath 'package-lock.json') {
-		$raw = Get-Content -Raw -LiteralPath 'package-lock.json' -Encoding UTF8
-		$versions['package-lock.json'] = if ($raw -match '"version"\s*:\s*"([^"]+)"') { $Matches[1] } else { '<missing>' }
+		$lockRaw = Get-Content -Raw -LiteralPath 'package-lock.json' -Encoding UTF8
+		$versions['package-lock.json'] = if ($lockRaw -match '"version"\s*:\s*"([^"]+)"') { $Matches[1] } else { '<missing>' }
+		if ($lockRaw -match '(?s)"packages"\s*:\s*\{\s*""\s*:\s*\{[^}]*?"version"\s*:\s*"([^"]+)"') {
+			$versions['package-lock.json (root)'] = $Matches[1]
+		}
 	}
 	foreach ($tc in @('src-tauri/tauri.conf.json', 'tauri.conf.json')) {
 		if (Test-Path -LiteralPath $tc) { $versions[$tc] = (Get-Content -Raw -LiteralPath $tc -Encoding UTF8 | ConvertFrom-Json).version }
@@ -52,12 +66,12 @@ Invoke-Step 'Version manifest sync' {
 	foreach ($ct in @('src-tauri/Cargo.toml', 'Cargo.toml')) {
 		if (Test-Path -LiteralPath $ct) {
 			$raw = Get-Content -Raw -LiteralPath $ct -Encoding UTF8
-			$versions[$ct] = if ($raw -match '(?ms)^\[(?:workspace\.)?package\].*?^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '<missing>' }
+			$versions[$ct] = if ($raw -match '(?ms)^\[(?:workspace\.)?package\](?:(?!^\[).)*?^version\s*=\s*[''"]([^''"]+)[''"]') { $Matches[1] } else { '<missing>' }
 		}
 	}
 	if (Test-Path -LiteralPath 'gloria.toml') {
 		$raw = Get-Content -Raw -LiteralPath 'gloria.toml' -Encoding UTF8
-		$versions['gloria.toml'] = if ($raw -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '<missing>' }
+		$versions['gloria.toml'] = if ($raw -match '(?m)^version\s*=\s*[''"]([^''"]+)[''"]') { $Matches[1] } else { '<missing>' }
 	}
 	foreach ($k in $versions.Keys) { Write-Host ("  {0,-28} {1}" -f $k, $versions[$k]) }
 	$uniq = @($versions.Values | Select-Object -Unique)
@@ -66,7 +80,7 @@ Invoke-Step 'Version manifest sync' {
 
 Invoke-Step 'GloriaSetup manifest check' { & npx --yes gloria-setup@latest --check --manifest gloria.toml }
 
-$brainBat = if (Test-Path -LiteralPath (Join-Path $RepoRoot 'install-brain.bat')) { Join-Path $RepoRoot 'install-brain.bat' } elseif (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.brain\install-brain.bat')) { Join-Path $env:USERPROFILE '.brain\install-brain.bat' } else { $null }
+$brainBat = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.brain\brain.cmd')) { Join-Path $env:USERPROFILE '.brain\brain.cmd' } elseif (Test-Path -LiteralPath (Join-Path $RepoRoot 'install-brain.bat')) { Join-Path $RepoRoot 'install-brain.bat' } elseif (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.brain\install-brain.bat')) { Join-Path $env:USERPROFILE '.brain\install-brain.bat' } else { $null }
 if ($brainBat) { Invoke-Step 'Brain sync check' { & $brainBat check . } }
 
 Write-Host "`n=== Summary ===" -ForegroundColor Cyan

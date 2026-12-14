@@ -28,6 +28,8 @@ const SHORT_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCKFILE_TIMEOUT: Duration = Duration::from_secs(90);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(90 * 60);
+const TEMPLATE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseVersionFile {
@@ -95,12 +97,14 @@ pub struct ReleaseStarted {
     pub version: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StepEvent<'a> {
     run_id: &'a str,
     step_id: &'a str,
     status: &'a str,
     detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +134,16 @@ pub struct ReleaseOutcome {
 /// Where a release run reports progress: the Tauri UI (events) or the CLI (stdout).
 pub trait ReleaseSink: Send + Sync {
     fn step(&self, run_id: &str, step_id: &str, status: &str, detail: Option<String>);
+    fn step_with_url(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        status: &str,
+        detail: Option<String>,
+        _run_url: Option<String>,
+    ) {
+        self.step(run_id, step_id, status, detail);
+    }
     fn log(&self, run_id: &str, stream: &str, text: String);
     fn done(&self, outcome: &ReleaseOutcome);
 }
@@ -140,6 +154,16 @@ struct TauriSink(AppHandle);
 
 impl ReleaseSink for TauriSink {
     fn step(&self, run_id: &str, step_id: &str, status: &str, detail: Option<String>) {
+        self.step_with_url(run_id, step_id, status, detail, None);
+    }
+    fn step_with_url(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        status: &str,
+        detail: Option<String>,
+        run_url: Option<String>,
+    ) {
         let _ = self.0.emit(
             EVENT_STEP,
             StepEvent {
@@ -147,6 +171,7 @@ impl ReleaseSink for TauriSink {
                 step_id,
                 status,
                 detail,
+                run_url,
             },
         );
     }
@@ -159,8 +184,14 @@ impl ReleaseSink for TauriSink {
 }
 
 struct ReleaseHandle {
+    repo_key: String,
     current_pid: Arc<Mutex<Option<u32>>>,
     cancelled: Arc<AtomicBool>,
+}
+
+pub(crate) struct CancelState<'a> {
+    current_pid: &'a Arc<Mutex<Option<u32>>>,
+    cancelled: &'a Arc<AtomicBool>,
 }
 
 fn running() -> &'static Mutex<HashMap<String, ReleaseHandle>> {
@@ -168,8 +199,53 @@ fn running() -> &'static Mutex<HashMap<String, ReleaseHandle>> {
     RUNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn emit_step(app: &Sink, run_id: &str, step_id: &str, status: &str, detail: Option<String>) {
-    app.step(run_id, step_id, status, detail);
+fn repo_guard_key(repo: &Path) -> String {
+    crate::brain_core::normalize_path(repo).to_ascii_lowercase()
+}
+
+fn register_release(
+    run_id: &str,
+    repo: &Path,
+    current_pid: Arc<Mutex<Option<u32>>>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let repo_key = repo_guard_key(repo);
+    let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+    if map.contains_key(run_id) {
+        return Err(format!("Release run '{run_id}' is already active."));
+    }
+    if map.values().any(|h| h.repo_key == repo_key) {
+        return Err(format!(
+            "A release is already in progress for '{}'. Wait for it to finish or cancel it first.",
+            repo.display()
+        ));
+    }
+    map.insert(
+        run_id.to_string(),
+        ReleaseHandle {
+            repo_key,
+            current_pid,
+            cancelled,
+        },
+    );
+    Ok(())
+}
+
+fn emit_step(
+    app: &Sink,
+    run_id: &str,
+    step_id: &str,
+    status: &str,
+    detail: Option<String>,
+    run_url: Option<&str>,
+) {
+    app.step_with_url(
+        run_id,
+        step_id,
+        status,
+        detail,
+        run_url.map(str::to_string),
+    );
 }
 
 fn emit_log(app: &Sink, run_id: &str, stream: &'static str, text: String) {
@@ -213,12 +289,18 @@ fn build_cmd(program: &str, args: &[&str], cwd: &Path) -> Command {
     cmd
 }
 
-fn run_capture_in_dir(
+type RawCapture = (Option<i32>, Vec<u8>, Vec<u8>, bool);
+
+fn run_capture_raw_in_dir(
     cwd: &Path,
     program: &str,
     args: &[&str],
     timeout: Duration,
-) -> Result<(Option<i32>, String, String, bool), String> {
+    cancel: Option<&CancelState<'_>>,
+) -> Result<RawCapture, String> {
+    if cancel.is_some_and(|c| c.cancelled.load(Ordering::Relaxed)) {
+        return Err("Cancelled.".to_string());
+    }
     let mut cmd = build_cmd(program, args, cwd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -226,44 +308,84 @@ fn run_capture_in_dir(
         .spawn()
         .map_err(|e| format!("Failed to start '{program}': {e}"))?;
 
+    if let Some(c) = cancel {
+        *c.current_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
+    }
+
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
 
     let out_t = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = out_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        clis::clean_output(&buf)
+        out_pipe
+            .map(|p| clis::read_capped(p, MAX_CAPTURE_BYTES))
+            .unwrap_or_default()
     });
     let err_t = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = err_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        clis::clean_output(&buf)
+        err_pipe
+            .map(|p| clis::read_capped(p, MAX_CAPTURE_BYTES))
+            .unwrap_or_default()
     });
 
     let start = Instant::now();
     let mut timed_out = false;
-    let status = loop {
+    let mut was_cancelled = false;
+    let wait_res = loop {
+        if cancel.is_some_and(|c| c.cancelled.load(Ordering::Relaxed)) {
+            was_cancelled = true;
+            let _ = clis::kill_tree(child.id());
+            let _ = child.wait();
+            break Ok(None);
+        }
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(s)) => break Ok(Some(s)),
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
                     let _ = clis::kill_tree(child.id());
-                    break child.wait().ok();
+                    break Ok(child.wait().ok());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(format!("Failed waiting for '{program}': {e}")),
+            Err(e) => {
+                let _ = clis::kill_tree(child.id());
+                let _ = child.wait();
+                break Err(format!("Failed waiting for '{program}': {e}"));
+            }
         }
     };
 
+    if let Some(c) = cancel {
+        *c.current_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     let stdout = out_t.join().unwrap_or_default();
     let stderr = err_t.join().unwrap_or_default();
+
+    if was_cancelled || cancel.is_some_and(|c| c.cancelled.load(Ordering::Relaxed)) {
+        return Err("Cancelled.".to_string());
+    }
+    let status = wait_res?;
     Ok((status.and_then(|s| s.code()), stdout, stderr, timed_out))
+}
+
+fn run_capture_in_dir_c(
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    cancel: Option<&CancelState<'_>>,
+) -> Result<(Option<i32>, String, String, bool), String> {
+    let (code, out, err, timed_out) = run_capture_raw_in_dir(cwd, program, args, timeout, cancel)?;
+    Ok((code, clis::clean_output(&out), clis::clean_output(&err), timed_out))
+}
+
+fn run_capture_in_dir(
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(Option<i32>, String, String, bool), String> {
+    run_capture_in_dir_c(cwd, program, args, timeout, None)
 }
 
 pub fn clean_log_line(raw: &str) -> String {
@@ -275,12 +397,11 @@ pub fn clean_log_line(raw: &str) -> String {
 }
 
 fn push_recent(recent: &Arc<Mutex<Vec<String>>>, line: &str) {
-    if let Ok(mut buf) = recent.lock() {
-        buf.push(line.to_string());
-        if buf.len() > 200 {
-            let drain = buf.len() - 200;
-            buf.drain(0..drain);
-        }
+    let mut buf = recent.lock().unwrap_or_else(|e| e.into_inner());
+    buf.push(line.to_string());
+    if buf.len() > 200 {
+        let drain = buf.len() - 200;
+        buf.drain(0..drain);
     }
 }
 
@@ -337,9 +458,7 @@ fn run_streaming(
         .spawn()
         .map_err(|e| format!("Failed to start '{program}': {e}"))?;
 
-    if let Ok(mut slot) = current_pid.lock() {
-        *slot = Some(child.id());
-    }
+    *current_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
 
     let out_t = child
         .stdout
@@ -371,13 +490,15 @@ fn run_streaming(
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(e) => break Err(format!("Failed waiting for '{program}': {e}")),
+            Err(e) => {
+                let _ = clis::kill_tree(child.id());
+                let _ = child.wait();
+                break Err(format!("Failed waiting for '{program}': {e}"));
+            }
         }
     };
 
-    if let Ok(mut slot) = current_pid.lock() {
-        *slot = None;
-    }
+    *current_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
     for t in [out_t, err_t].into_iter().flatten() {
         let _ = t.join();
@@ -403,9 +524,7 @@ fn run_streaming(
 
 pub fn cancel(run_id: &str) -> Result<bool, String> {
     let pid = {
-        let map = running()
-            .lock()
-            .map_err(|_| "Release table is poisoned.".to_string())?;
+        let map = running().lock().unwrap_or_else(|e| e.into_inner());
         let Some(h) = map.get(run_id) else {
             return Ok(false);
         };
@@ -420,33 +539,29 @@ pub fn cancel(run_id: &str) -> Result<bool, String> {
 }
 
 pub fn cancel_all() {
-    let pids: Vec<u32> = running()
-        .lock()
-        .map(|map| {
-            map.values()
-                .filter_map(|h| {
-                    h.cancelled.store(true, Ordering::Relaxed);
-                    *h.current_pid.lock().unwrap_or_else(|e| e.into_inner())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let pids: Vec<u32> = {
+        let map = running().lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter_map(|h| {
+                h.cancelled.store(true, Ordering::Relaxed);
+                *h.current_pid.lock().unwrap_or_else(|e| e.into_inner())
+            })
+            .collect()
+    };
     for pid in pids {
         let _ = clis::kill_tree(pid);
     }
 }
 
 pub fn normalize_version(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches(['v', 'V'])
-        .trim()
-        .to_string()
+    let trimmed = raw.trim();
+    trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed).trim().to_string()
 }
 
 pub fn validate_version(v: &str) -> Result<(), String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$").expect("valid semver regex")
+        Regex::new(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$").expect("valid semver regex")
     });
     if v.is_empty() {
         return Err("Version cannot be empty.".to_string());
@@ -465,16 +580,16 @@ pub fn suggest_next_version(current: Option<&str>) -> String {
     };
     if let Some((base, pre)) = cur.split_once('-') {
         if let Some((prefix, tail)) = pre.rsplit_once('.') {
-            if let Ok(num) = tail.parse::<u64>() {
-                return format!("{base}-{prefix}.{}", num + 1);
+            if let Some(num) = tail.parse::<u64>().ok().and_then(|v| v.checked_add(1)) {
+                return format!("{base}-{prefix}.{num}");
             }
         }
         return format!("{base}-{pre}.1");
     }
     let parts: Vec<&str> = cur.split('.').collect();
     if parts.len() == 3 {
-        if let Ok(patch) = parts[2].parse::<u64>() {
-            return format!("{}.{}.{}", parts[0], parts[1], patch + 1);
+        if let Some(patch) = parts[2].parse::<u64>().ok().and_then(|v| v.checked_add(1)) {
+            return format!("{}.{}.{patch}", parts[0], parts[1]);
         }
     }
     "0.1.0".to_string()
@@ -497,12 +612,28 @@ fn is_gloria_setup_repo(repo_root: &Path) -> bool {
     false
 }
 
+fn parse_toml_header(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    if trimmed.starts_with("[[") {
+        // Array-of-tables headers (e.g. `[[bin]]`) end the active standard table section.
+        return Some(String::new());
+    }
+    let end = trimmed.find(']')?;
+    let after = trimmed[end + 1..].trim();
+    if !after.is_empty() && !after.starts_with('#') {
+        return None;
+    }
+    Some(trimmed[1..end].trim().to_string())
+}
+
 fn read_toml_section_version(raw: &str, sections: &[&str]) -> Option<String> {
     let mut current_section = String::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.starts_with("[[") {
-            current_section = trimmed[1..trimmed.len() - 1].trim().to_string();
+        if let Some(sec) = parse_toml_header(trimmed) {
+            current_section = sec;
             continue;
         }
         if sections.contains(&current_section.as_str()) {
@@ -510,7 +641,11 @@ fn read_toml_section_version(raw: &str, sections: &[&str]) -> Option<String> {
                 let rest = rest.trim_start();
                 if let Some(rest) = rest.strip_prefix('=') {
                     let val = rest.trim();
-                    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.split('"').next()) {
+                    if let Some(inner) = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.split('"').next())
+                        .or_else(|| val.strip_prefix('\'').and_then(|s| s.split('\'').next()))
+                    {
                         return Some(inner.to_string());
                     }
                 }
@@ -521,8 +656,15 @@ fn read_toml_section_version(raw: &str, sections: &[&str]) -> Option<String> {
 }
 
 fn replace_toml_section_version(raw: &str, sections: &[&str], new_version: &str) -> Option<String> {
+    static DQ_RE: OnceLock<Regex> = OnceLock::new();
+    static SQ_RE: OnceLock<Regex> = OnceLock::new();
+    let dq_re = DQ_RE.get_or_init(|| {
+        Regex::new(r#"^(\s*version\s*=\s*")([^"]+)(".*)$"#).expect("valid toml dq version regex")
+    });
+    let sq_re = SQ_RE.get_or_init(|| {
+        Regex::new(r"^(\s*version\s*=\s*')([^']+)('.*)$").expect("valid toml sq version regex")
+    });
     let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let re = Regex::new(r#"^(\s*version\s*=\s*")([^"]+)(".*)$"#).ok()?;
     let mut current_section = String::new();
     let mut changed = false;
     let mut out_lines: Vec<String> = Vec::new();
@@ -530,13 +672,13 @@ fn replace_toml_section_version(raw: &str, sections: &[&str], new_version: &str)
     for line in raw.split('\n') {
         let line_clean = line.strip_suffix('\r').unwrap_or(line);
         let trimmed = line_clean.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.starts_with("[[") {
-            current_section = trimmed[1..trimmed.len() - 1].trim().to_string();
+        if let Some(sec) = parse_toml_header(trimmed) {
+            current_section = sec;
             out_lines.push(line_clean.to_string());
             continue;
         }
         if !changed && sections.contains(&current_section.as_str()) {
-            if let Some(cap) = re.captures(line_clean) {
+            if let Some(cap) = dq_re.captures(line_clean).or_else(|| sq_re.captures(line_clean)) {
                 out_lines.push(format!("{}{new_version}{}", &cap[1], &cap[3]));
                 changed = true;
                 continue;
@@ -616,6 +758,36 @@ fn replace_first_json_version(raw: &str, new_version: &str) -> Option<String> {
     Some(format!("{}{new_version}{}", &raw[..start], &raw[end..]))
 }
 
+fn readme_ref_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"projectGloria/GloriaSetup@v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)")
+            .expect("valid readme ref regex")
+    })
+}
+
+fn gloria_toml_version_dq_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?m)^(version\s*=\s*")([^"]+)(")"#).expect("valid gloria dq regex"))
+}
+
+fn gloria_toml_version_sq_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^(version\s*=\s*')([^']+)(')").expect("valid gloria sq regex"))
+}
+
+fn gradle_version_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?m)^(\s*versionName\s*=?\s*")([^"]+)(")"#).expect("valid gradle version regex")
+    })
+}
+
+fn pubspec_version_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^(version:\s*)([^\s#]+)").expect("valid pubspec version regex"))
+}
+
 fn detect_version_files(repo_root: &Path, is_gloria_setup: bool) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
 
@@ -631,10 +803,8 @@ fn detect_version_files(repo_root: &Path, is_gloria_setup: bool) -> Vec<(String,
             }
         }
         if let Ok(raw) = read_utf8(&repo_root.join("README.md")) {
-            if let Ok(re) = Regex::new(r"projectGloria/GloriaSetup@v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)") {
-                if let Some(cap) = re.captures(&raw) {
-                    found.push(("README.md".to_string(), cap[1].to_string()));
-                }
+            if let Some(cap) = readme_ref_re().captures(&raw) {
+                found.push(("README.md".to_string(), cap[1].to_string()));
             }
         }
         return found;
@@ -644,10 +814,11 @@ fn detect_version_files(repo_root: &Path, is_gloria_setup: bool) -> Vec<(String,
     let gloria_path = repo_root.join("gloria.toml");
     if gloria_path.is_file() {
         if let Ok(raw) = read_utf8(&gloria_path) {
-            if let Ok(re) = Regex::new(r#"(?m)^version\s*=\s*"([^"]+)""#) {
-                if let Some(cap) = re.captures(&raw) {
-                    found.push(("gloria.toml".to_string(), cap[1].to_string()));
-                }
+            if let Some(cap) = gloria_toml_version_dq_re()
+                .captures(&raw)
+                .or_else(|| gloria_toml_version_sq_re().captures(&raw))
+            {
+                found.push(("gloria.toml".to_string(), cap[2].to_string()));
             }
         }
     }
@@ -685,18 +856,17 @@ fn detect_version_files(repo_root: &Path, is_gloria_setup: bool) -> Vec<(String,
         }
     }
 
-    if let Ok(gradle_re) = Regex::new(r#"(?m)^\s*versionName\s*=?\s*"([^"]+)""#) {
-        for rel in [
-            "android/app/build.gradle",
-            "android/app/build.gradle.kts",
-            "app/build.gradle.kts",
-        ] {
-            let p = repo_root.join(rel);
-            if p.is_file() {
-                if let Ok(raw) = read_utf8(&p) {
-                    if let Some(cap) = gradle_re.captures(&raw) {
-                        found.push((rel.to_string(), cap[1].to_string()));
-                    }
+    let gradle_re = gradle_version_re();
+    for rel in [
+        "android/app/build.gradle",
+        "android/app/build.gradle.kts",
+        "app/build.gradle.kts",
+    ] {
+        let p = repo_root.join(rel);
+        if p.is_file() {
+            if let Ok(raw) = read_utf8(&p) {
+                if let Some(cap) = gradle_re.captures(&raw) {
+                    found.push((rel.to_string(), cap[2].to_string()));
                 }
             }
         }
@@ -714,10 +884,8 @@ fn detect_version_files(repo_root: &Path, is_gloria_setup: bool) -> Vec<(String,
     let pub_path = repo_root.join("pubspec.yaml");
     if pub_path.is_file() {
         if let Ok(raw) = read_utf8(&pub_path) {
-            if let Ok(re) = Regex::new(r"(?m)^version:\s*([^\s#]+)") {
-                if let Some(cap) = re.captures(&raw) {
-                    found.push(("pubspec.yaml".to_string(), cap[1].to_string()));
-                }
+            if let Some(cap) = pubspec_version_re().captures(&raw) {
+                found.push(("pubspec.yaml".to_string(), cap[2].to_string()));
             }
         }
     }
@@ -762,35 +930,32 @@ pub fn preflight(repo_path: &Path) -> Result<ReleasePreflight, String> {
 
     let mut blockers = Vec::new();
 
-    // Git branch & dirty files
-    let is_git_repo = repo_path.join(".git").exists();
     let mut git_branch = None;
     let mut dirty_files = Vec::new();
-    if is_git_repo {
-        if let Ok((Some(0), out, _, false)) =
-            run_capture_in_dir(repo_path, "git", &["branch", "--show-current"], SHORT_TIMEOUT)
-        {
-            let b = out.trim().to_string();
-            if !b.is_empty() {
-                if b != "main" {
-                    blockers.push(format!("Current branch is '{b}' (releases must run on 'main')."));
-                }
-                git_branch = Some(b);
-            } else {
-                blockers.push("Git HEAD is detached; switch to 'main' before releasing.".to_string());
-            }
-        }
-        if let Ok((Some(0), out, _, false)) =
-            run_capture_in_dir(repo_path, "git", &["status", "--short"], SHORT_TIMEOUT)
-        {
-            dirty_files = out
-                .lines()
-                .map(|l| l.trim_end().to_string())
-                .filter(|l| !l.trim().is_empty())
-                .collect();
-        }
-    } else {
+    if !repo_path.join(".git").exists() {
         blockers.push("Not a git repository.".to_string());
+    } else {
+        match current_branch(repo_path) {
+            Ok(branch) => {
+                if branch != "main" {
+                    blockers.push(format!("Current branch is '{branch}' (releases must run on 'main')."));
+                }
+                git_branch = Some(branch);
+            }
+            Err(err) => blockers.push(err),
+        }
+        match porcelain_paths_c(repo_path, None) {
+            Ok(paths) => {
+                if let Err(err) = protect_release_files(&paths, is_gloria_setup, false) {
+                    blockers.push(err);
+                }
+                dirty_files = paths;
+            }
+            Err(err) => blockers.push(err),
+        }
+        if checked_output(repo_path, "git", &["remote", "get-url", "origin"], None).is_err() {
+            blockers.push("Cannot determine the origin remote.".into());
+        }
     }
 
     // Workflow status (missing/custom release.yml is auto-bootstrapped via GloriaSetup)
@@ -820,29 +985,26 @@ pub fn preflight(repo_path: &Path) -> Result<ReleasePreflight, String> {
     let mut existing_tags = Vec::new();
     let mut last_release = None;
     if gh_available {
-        if let Ok((Some(0), out, _, false)) = run_capture_in_dir(
-            repo_path,
-            "gh",
-            &["release", "list", "--limit", "15", "--json", "tagName"],
-            SHORT_TIMEOUT,
-        ) {
-            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&out) {
-                for item in arr {
-                    if let Some(tag) = item.get("tagName").and_then(|t| t.as_str()) {
-                        existing_tags.push(tag.to_string());
-                    }
-                }
-                last_release = existing_tags.first().cloned();
+        match github_preflight(repo_path) {
+            Ok(tags) => {
+                last_release = tags.first().cloned();
+                existing_tags = tags;
             }
+            Err(err) => blockers.push(err),
         }
     }
 
     let dev_self_release = if cfg!(debug_assertions) {
         let target_dir = repo_path.join("src-tauri").join("target");
         let norm = |p: &Path| crate::brain_core::normalize_path(p).to_ascii_lowercase();
+        let td = norm(&target_dir);
+        let prefix = if td.ends_with('\\') { td.clone() } else { format!("{td}\\") };
         std::env::current_exe()
             .ok()
-            .is_some_and(|exe| norm(&exe).starts_with(&norm(&target_dir)))
+            .is_some_and(|exe| {
+                let e = norm(&exe);
+                e == td || e.starts_with(&prefix)
+            })
     } else {
         false
     };
@@ -1090,7 +1252,29 @@ fn detect_tauri_identifier(repo_root: &Path) -> Option<String> {
     None
 }
 
+fn validate_safe_artifact_name(label: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value != value.trim() {
+        return Err(format!("Invalid {label} '{value}': must be non-empty without leading/trailing whitespace."));
+    }
+    if value.starts_with('.') || value.contains("..") {
+        return Err(format!("Invalid {label} '{value}': cannot start with '.' or contain '..'."));
+    }
+    let ok = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '));
+    if !ok {
+        return Err(format!(
+            "Invalid {label} '{value}': contains characters unsafe for YAML/PowerShell."
+        ));
+    }
+    Ok(())
+}
+
 fn build_steps_for_stack(repo_root: &Path, repo_name: &str, main_exe: &str, stack: AppStack) -> Result<String, String> {
+    validate_safe_artifact_name("repo_name", repo_name)?;
+    if matches!(stack, AppStack::Tauri | AppStack::Rust) {
+        validate_safe_artifact_name("main_exe", main_exe)?;
+    }
     let has_pkg_lock = repo_root.join("package-lock.json").is_file();
     let has_cargo_lock = repo_root.join("src-tauri/Cargo.lock").is_file() || repo_root.join("Cargo.lock").is_file();
     let has_tsconfig = repo_root.join("tsconfig.json").is_file();
@@ -1143,9 +1327,9 @@ fn build_steps_for_stack(repo_root: &Path, repo_name: &str, main_exe: &str, stac
           $ErrorActionPreference = "Stop"
           if (Test-Path stage) {{ Remove-Item -Recurse -Force stage }}
           New-Item -ItemType Directory -Path stage | Out-Null
-          $bin = "src-tauri\target\release\{main_exe}"
+          $bin = 'src-tauri\target\release\{main_exe}'
           if (-not (Test-Path $bin)) {{ throw "Built binary not found: $bin" }}
-          Copy-Item $bin "stage\{main_exe}""#
+          Copy-Item $bin 'stage\{main_exe}'"#
             ))
         }
         AppStack::Electron => {
@@ -1170,7 +1354,7 @@ fn build_steps_for_stack(repo_root: &Path, repo_name: &str, main_exe: &str, stac
           $ErrorActionPreference = "Stop"
           if (Test-Path stage) {{ Remove-Item -Recurse -Force stage }}
           New-Item -ItemType Directory -Path stage | Out-Null
-          Copy-Item "dist\win-unpacked\*" "stage\" -Recurse -Force"#
+          Copy-Item 'dist\win-unpacked\*' 'stage\' -Recurse -Force"#
             ))
         }
         AppStack::Rust => {
@@ -1198,9 +1382,9 @@ fn build_steps_for_stack(repo_root: &Path, repo_name: &str, main_exe: &str, stac
           $ErrorActionPreference = "Stop"
           if (Test-Path stage) {{ Remove-Item -Recurse -Force stage }}
           New-Item -ItemType Directory -Path stage | Out-Null
-          $bin = "target\release\{main_exe}"
+          $bin = 'target\release\{main_exe}'
           if (-not (Test-Path $bin)) {{ throw "Built binary not found: $bin" }}
-          Copy-Item $bin "stage\{main_exe}""#
+          Copy-Item $bin 'stage\{main_exe}'"#
             ))
         }
         AppStack::Extension => {
@@ -1223,7 +1407,11 @@ fn build_steps_for_stack(repo_root: &Path, repo_name: &str, main_exe: &str, stac
             } else {
                 String::new()
             };
-            let src_dir = if repo_root.join("dist").is_dir() || has_pkg { "dist\\*" } else { "*" };
+            let archive_cmd = if repo_root.join("dist").is_dir() || has_pkg {
+                "Compress-Archive -Path 'dist\\*' -DestinationPath $dest -Force"
+            } else {
+                "Get-ChildItem -Force | Where-Object { $_.Name -notin @('.git', 'stage') } | Compress-Archive -DestinationPath $dest -Force"
+            };
             Ok(format!(
                 r#"{build_step}      - name: Package extension
         shell: pwsh
@@ -1231,7 +1419,8 @@ fn build_steps_for_stack(repo_root: &Path, repo_name: &str, main_exe: &str, stac
           $ErrorActionPreference = "Stop"
           if (Test-Path stage) {{ Remove-Item -Recurse -Force stage }}
           New-Item -ItemType Directory -Path stage | Out-Null
-          Compress-Archive -Path "{src_dir}" -DestinationPath "stage\{repo_name}-$env:VERSION.zip" -Force"#
+          $dest = Join-Path 'stage' ('{repo_name}-' + $env:VERSION + '.zip')
+          {archive_cmd}"#
             ))
         }
         other => Err(format!(
@@ -1240,29 +1429,95 @@ fn build_steps_for_stack(repo_root: &Path, repo_name: &str, main_exe: &str, stac
     }
 }
 
-/// Paths `git status` reports as changed or untracked (repo-relative, forward slashes).
-fn porcelain_paths(repo: &Path) -> Vec<String> {
-    let Ok((Some(0), out, _, false)) =
-        run_capture_in_dir(repo, "git", &["status", "--porcelain=v1", "-uall"], SHORT_TIMEOUT)
-    else {
-        return Vec::new();
-    };
-    out.lines()
-        .filter(|l| l.len() > 2)
-        .filter_map(|l| {
-            // `clean_output` trims leading whitespace on the first line, turning ` M path` into `M path`.
-            let path = if l.as_bytes().get(2) == Some(&b' ') {
-                &l[3..]
-            } else if l.as_bytes().get(1) == Some(&b' ') {
-                &l[2..]
-            } else {
-                return None;
-            };
-            let path = path.rsplit(" -> ").next().unwrap_or(path);
-            let cleaned = path.trim().trim_matches('"').replace('\\', "/");
-            (!cleaned.is_empty()).then_some(cleaned)
-        })
-        .collect()
+/// Parses raw NUL-separated output of `git status --porcelain=v1 -z -uall`.
+fn parse_porcelain_z(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut parts = bytes.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+        if !path.is_empty() {
+            out.push(path);
+        }
+        // Renames/copies emit `XY new_path\0old_path\0`; skip the trailing old_path token.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _ = parts.next();
+        }
+    }
+    out
+}
+
+fn checked_output(
+    repo: &Path, program: &str, args: &[&str], cancel: Option<&CancelState<'_>>,
+) -> Result<String, String> {
+    let (status, out, err, timed_out) = run_capture_in_dir_c(repo, program, args, SHORT_TIMEOUT, cancel)?;
+    if timed_out || status != Some(0) || out.trim().is_empty() {
+        return Err(format!("{program} {} failed: {}", args.join(" "),
+            if timed_out { "timed out" } else if err.is_empty() { "no valid response" } else { &err }));
+    }
+    Ok(out.trim().to_string())
+}
+
+fn ensure_unpublished(tag: &str, code: Option<i32>, err: &str, timeout: bool) -> Result<(), String> {
+    if !timeout && code == Some(0) {
+        return Err(format!("Release {tag} already exists on GitHub."));
+    }
+    // gh release view reports missing tags separately from transport/auth failures.
+    if !timeout && code == Some(1) && err.trim().eq_ignore_ascii_case("release not found") {
+        return Ok(());
+    }
+    Err(format!("Unable to verify release {tag} on GitHub: {}", if timeout { "timed out" } else { err }))
+}
+
+fn current_branch(repo: &Path) -> Result<String, String> {
+    checked_output(repo, "git", &["branch", "--show-current"], None)
+        .map_err(|e| format!("Cannot confirm Git branch. Check for a detached HEAD. {e}"))
+}
+
+fn github_preflight(repo: &Path) -> Result<Vec<String>, String> {
+    let permission = checked_output(repo, "gh", &["repo", "view", "--json", "viewerPermission", "--jq", ".viewerPermission"], None)?;
+    if !matches!(permission.as_str(), "ADMIN" | "MAINTAIN" | "WRITE") {
+        return Err("GitHub write access is required to release. Check gh authentication.".into());
+    }
+    let out = checked_output(repo, "gh", &["release", "list", "--limit", "15", "--json", "tagName"], None)?;
+    #[derive(Deserialize)]
+    struct Tag { #[serde(rename = "tagName")] name: String }
+    serde_json::from_str::<Vec<Tag>>(&out)
+        .map(|items| items.into_iter().map(|item| item.name).collect())
+        .map_err(|e| format!("Cannot read GitHub release list: {e}"))
+}
+
+fn porcelain_paths_c(repo: &Path, cancel: Option<&CancelState<'_>>) -> Result<Vec<String>, String> {
+    let (code, out, err, timeout) = run_capture_raw_in_dir(
+        repo, "git", &["status", "--porcelain=v1", "-z", "-uall"], SHORT_TIMEOUT, cancel,
+    )?;
+    if timeout || code != Some(0) || out.len() >= MAX_CAPTURE_BYTES || (!out.is_empty() && !out.ends_with(&[0])) {
+        return Err(format!("Cannot reliably determine Git changes: {}", clis::clean_output(&err)));
+    }
+    Ok(parse_porcelain_z(&out))
+}
+
+fn protect_release_files(dirty: &[String], setup: bool, formatting: bool) -> Result<(), String> {
+    let paths = [
+        "gloria.toml", "package.json", "package-lock.json", "src-tauri/tauri.conf.json",
+        "tauri.conf.json", "Cargo.toml", "Cargo.lock", "src-tauri/Cargo.toml",
+        "src-tauri/Cargo.lock", "manifest.json", "android/app/build.gradle",
+        "android/app/build.gradle.kts", "app/build.gradle.kts", "pyproject.toml",
+        "pubspec.yaml", ".github/workflows/release.yml",
+    ];
+    let conflicts = dirty.iter().filter(|p| {
+        let path = p.to_ascii_lowercase();
+        paths.iter().any(|name| name.eq_ignore_ascii_case(&path)) || (setup && matches!(path.as_str(), "npm/package.json" | "readme.md"))
+            || (formatting && path.ends_with(".rs"))
+    }).cloned().collect::<Vec<_>>();
+    if !conflicts.is_empty() {
+        return Err(format!("Commit or stash changes to release files first: {}", conflicts.join(", ")));
+    }
+    Ok(())
 }
 
 /// The GitHub repo name from `origin` (so gloria.toml id/name match it), else the folder name.
@@ -1299,10 +1554,13 @@ pub fn load_release_template(repo_root: &Path) -> Result<String, String> {
     {
         return read_utf8(&local);
     }
-    static REMOTE: Mutex<Option<String>> = Mutex::new(None);
-    if let Ok(guard) = REMOTE.lock() {
-        if let Some(cached) = guard.as_ref() {
-            return Ok(cached.clone());
+    static REMOTE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    {
+        let guard = REMOTE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < TEMPLATE_CACHE_TTL {
+                return Ok(cached.clone());
+            }
         }
     }
     let fetched = match run_capture_in_dir(
@@ -1323,9 +1581,7 @@ pub fn load_release_template(repo_root: &Path) -> Result<String, String> {
         )),
         Err(e) => Err(format!("Could not read the GloriaSetup release template: {e}")),
     }?;
-    if let Ok(mut guard) = REMOTE.lock() {
-        *guard = Some(fetched.clone());
-    }
+    *REMOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fetched.clone()));
     Ok(fetched)
 }
 
@@ -1408,10 +1664,14 @@ pub fn bootstrap_gloria_setup(
     repo_root: &Path,
     version_override: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    if current_branch(repo_root)? != "main" {
+        return Err("Set up releases on main.".into());
+    }
+    protect_release_files(&porcelain_paths_c(repo_root, None)?, is_gloria_setup_repo(repo_root), false)?;
     bootstrap_gloria_setup_with(repo_root, version_override, None)
 }
 
-/// `bootstrap_gloria_setup` with an explicit release.yml template (used by tests).
+/// Escapes a string for a TOML double-quoted basic string, including ASCII control chars.
 pub fn toml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1421,10 +1681,39 @@ pub fn toml_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) <= 0x1F || c == '\u{007F}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
             c => out.push(c),
         }
     }
     out
+}
+
+/// Formats a `data_folders` TOML string: single-quoted literal string (`'%APPDATA%\...'`)
+/// when free of `'` and control chars, otherwise a double-quoted `toml_escape` basic string.
+fn toml_data_folder(path: &str) -> String {
+    let can_literal = !path.contains('\'')
+        && !path
+            .chars()
+            .any(|c| (c as u32) <= 0x1F || c == '\u{007F}');
+    if can_literal {
+        format!("'{path}'")
+    } else {
+        format!("\"{}\"", toml_escape(path))
+    }
+}
+
+fn placeholder_build_step_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?ms)^      - name: Build\r?\n        shell: pwsh\r?\n        run: \|\r?\n          throw 'Replace this step with the app build, then copy the result into stage/'",
+        )
+        .expect("valid placeholder build step regex")
+    })
 }
 
 fn bootstrap_gloria_setup_with(
@@ -1468,9 +1757,9 @@ fn bootstrap_gloria_setup_with(
         if stack == AppStack::Tauri {
             lines.push("needs_webview2 = true".to_string());
         }
-        let mut data_folders = vec![format!("'%APPDATA%\\{}'", repo_name.replace('\'', "''"))];
+        let mut data_folders = vec![toml_data_folder(&format!("%APPDATA%\\{repo_name}"))];
         if let Some(ident) = detect_tauri_identifier(repo_root) {
-            data_folders.push(format!("'%LOCALAPPDATA%\\{}'", ident.replace('\'', "''")));
+            data_folders.push(toml_data_folder(&format!("%LOCALAPPDATA%\\{ident}")));
         }
         lines.push(format!("data_folders = [{}]", data_folders.join(", ")));
         let content = format!("{}\n", lines.join("\n"));
@@ -1499,18 +1788,15 @@ fn bootstrap_gloria_setup_with(
             let backup = wf_path.with_file_name("release.yml.pre-gloria");
             if !backup.exists() {
                 write_utf8_no_bom(&backup, old)?;
-                created.push(".github/workflows/release.yml.pre-gloria".to_string());
+                // The migration backup stays local and is never staged.
             }
         }
-        let placeholder_re = Regex::new(
-            r"(?ms)^      - name: Build\r?\n        shell: pwsh\r?\n        run: \|\r?\n          throw 'Replace this step with the app build, then copy the result into stage/'",
-        )
-        .map_err(|e| e.to_string())?;
+        let placeholder_re = placeholder_build_step_re();
         if !placeholder_re.is_match(&template) {
             return Err("Could not locate placeholder Build step in GloriaSetup template.".to_string());
         }
         let rendered = placeholder_re
-            .replace(&template, build_steps.as_str())
+            .replace(&template, regex::NoExpand(build_steps.as_str()))
             .into_owned();
         if let Some(parent) = wf_path.parent() {
             std::fs::create_dir_all(parent)
@@ -1523,224 +1809,288 @@ fn bootstrap_gloria_setup_with(
     Ok(created)
 }
 
+#[cfg(test)]
 pub fn bump_version_files(
     repo_root: &Path,
     new_version: &str,
     run_lockfile_cmds: bool,
 ) -> Result<Vec<String>, String> {
-    let is_gloria_setup = is_gloria_setup_repo(repo_root);
-    let mut updated = Vec::new();
+    bump_version_files_c(repo_root, new_version, run_lockfile_cmds, None, &mut Vec::new())
+}
 
-    if is_gloria_setup {
-        let cargo_path = repo_root.join("Cargo.toml");
-        if cargo_path.is_file() {
-            let raw = read_utf8(&cargo_path)?;
-            if let Some(next) = replace_toml_section_version(&raw, &["workspace.package"], new_version) {
-                write_utf8_no_bom(&cargo_path, &next)?;
-                updated.push("Cargo.toml".to_string());
-            }
-        }
-        let npm_pkg = repo_root.join("npm/package.json");
-        if npm_pkg.is_file() {
-            let raw = read_utf8(&npm_pkg)?;
-            if let Some(next) = replace_first_json_version(&raw, new_version) {
-                write_utf8_no_bom(&npm_pkg, &next)?;
-                updated.push("npm/package.json".to_string());
-            }
-        }
-        let readme = repo_root.join("README.md");
-        if readme.is_file() {
-            let raw = read_utf8(&readme)?;
-            let re = Regex::new(
-                r"projectGloria/GloriaSetup@v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?",
-            )
-            .map_err(|e| e.to_string())?;
-            if re.is_match(&raw) {
-                let next = re
-                    .replace_all(&raw, format!("projectGloria/GloriaSetup@v{new_version}"))
-                    .into_owned();
-                write_utf8_no_bom(&readme, &next)?;
-                updated.push("README.md".to_string());
-            }
-        }
-        if run_lockfile_cmds && repo_root.join("Cargo.lock").is_file() {
-            let (code, _, err, timed_out) = run_capture_in_dir(
-                repo_root,
-                "cargo",
-                &["update", "--workspace", "--offline"],
-                LOCKFILE_TIMEOUT,
-            )?;
-            if timed_out || code != Some(0) {
-                return Err(format!("cargo update --workspace --offline failed: {err}"));
-            }
-            updated.push("Cargo.lock".to_string());
-        }
-        return Ok(updated);
+fn snapshot_for_rollback(backups: &mut Vec<(PathBuf, Vec<u8>)>, p: &Path) -> Result<(), String> {
+    if p.is_file() && !backups.iter().any(|(existing, _)| existing == p) {
+        let bytes = std::fs::read(p)
+            .map_err(|e| format!("Failed reading '{}' for rollback snapshot: {e}", p.display()))?;
+        backups.push((p.to_path_buf(), bytes));
     }
+    Ok(())
+}
 
-    // gloria.toml
-    let gloria_path = repo_root.join("gloria.toml");
-    if gloria_path.is_file() {
-        let raw = read_utf8(&gloria_path)?;
-        let re = Regex::new(r#"(?m)^(version\s*=\s*")([^"]+)(")"#).map_err(|e| e.to_string())?;
-        if re.is_match(&raw) {
-            let next = re
-                .replace(&raw, |c: &regex::Captures| format!("{}{new_version}{}", &c[1], &c[3]))
-                .into_owned();
-            write_utf8_no_bom(&gloria_path, &next)?;
-            updated.push("gloria.toml".to_string());
-        }
-    }
+fn bump_version_files_c(
+    repo_root: &Path,
+    new_version: &str,
+    run_lockfile_cmds: bool,
+    cancel: Option<&CancelState<'_>>,
+    backups: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<Vec<String>, String> {
 
-    // package.json + package-lock.json
-    let pkg_path = repo_root.join("package.json");
-    if pkg_path.is_file() {
-        let raw = read_utf8(&pkg_path)?;
-        if let Some(next) = replace_first_json_version(&raw, new_version) {
-            write_utf8_no_bom(&pkg_path, &next)?;
-            updated.push("package.json".to_string());
-        }
-        if run_lockfile_cmds && repo_root.join("package-lock.json").is_file() {
-            let (code, _, err, timed_out) = run_capture_in_dir(
-                repo_root,
-                "npm",
-                &[
-                    "version",
-                    new_version,
-                    "--no-git-tag-version",
-                    "--allow-same-version",
-                ],
-                LOCKFILE_TIMEOUT,
-            )?;
-            if timed_out || code != Some(0) {
-                let (c2, _, err2, t2) = run_capture_in_dir(
-                    repo_root,
-                    "npm",
-                    &["install", "--package-lock-only"],
-                    LOCKFILE_TIMEOUT,
-                )?;
-                if t2 || c2 != Some(0) {
-                    return Err(format!(
-                        "Failed updating package-lock.json: {err} / {err2}"
-                    ));
+    let res: Result<Vec<String>, String> = (|| {
+        let is_gloria_setup = is_gloria_setup_repo(repo_root);
+        let mut updated = Vec::new();
+
+        if is_gloria_setup {
+            let cargo_path = repo_root.join("Cargo.toml");
+            if cargo_path.is_file() {
+                let raw = read_utf8(&cargo_path)?;
+                if let Some(next) = replace_toml_section_version(&raw, &["workspace.package"], new_version) {
+                    snapshot_for_rollback(backups, &cargo_path)?;
+                    write_utf8_no_bom(&cargo_path, &next)?;
+                    updated.push("Cargo.toml".to_string());
                 }
             }
-            updated.push("package-lock.json".to_string());
+            let npm_pkg = repo_root.join("npm/package.json");
+            if npm_pkg.is_file() {
+                let raw = read_utf8(&npm_pkg)?;
+                if let Some(next) = replace_first_json_version(&raw, new_version) {
+                    snapshot_for_rollback(backups, &npm_pkg)?;
+                    write_utf8_no_bom(&npm_pkg, &next)?;
+                    updated.push("npm/package.json".to_string());
+                }
+            }
+            let readme = repo_root.join("README.md");
+            if readme.is_file() {
+                let raw = read_utf8(&readme)?;
+                let re = readme_ref_re();
+                if re.is_match(&raw) {
+                    let replacement = format!("projectGloria/GloriaSetup@v{new_version}");
+                    let next = re
+                        .replace_all(&raw, regex::NoExpand(replacement.as_str()))
+                        .into_owned();
+                    snapshot_for_rollback(backups, &readme)?;
+                    write_utf8_no_bom(&readme, &next)?;
+                    updated.push("README.md".to_string());
+                }
+            }
+            if run_lockfile_cmds && repo_root.join("Cargo.lock").is_file() {
+                snapshot_for_rollback(backups, &repo_root.join("Cargo.lock"))?;
+                let (code, _, err, timed_out) = run_capture_in_dir_c(
+                    repo_root,
+                    "cargo",
+                    &["update", "--workspace", "--offline"],
+                    LOCKFILE_TIMEOUT,
+                    cancel,
+                )?;
+                if timed_out || code != Some(0) {
+                    return Err(format!("cargo update --workspace --offline failed: {err}"));
+                }
+                updated.push("Cargo.lock".to_string());
+            }
+            return Ok(updated);
         }
-    }
 
-    // tauri.conf.json
-    for rel in ["src-tauri/tauri.conf.json", "tauri.conf.json"] {
-        let p = repo_root.join(rel);
-        if p.is_file() {
-            let raw = read_utf8(&p)?;
+        // gloria.toml
+        let gloria_path = repo_root.join("gloria.toml");
+        if gloria_path.is_file() {
+            let raw = read_utf8(&gloria_path)?;
+            let next = if gloria_toml_version_dq_re().is_match(&raw) {
+                Some(
+                    gloria_toml_version_dq_re()
+                        .replace(&raw, |c: &regex::Captures| format!("{}{new_version}{}", &c[1], &c[3]))
+                        .into_owned(),
+                )
+            } else if gloria_toml_version_sq_re().is_match(&raw) {
+                Some(
+                    gloria_toml_version_sq_re()
+                        .replace(&raw, |c: &regex::Captures| format!("{}{new_version}{}", &c[1], &c[3]))
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+            if let Some(next) = next {
+                snapshot_for_rollback(backups, &gloria_path)?;
+                write_utf8_no_bom(&gloria_path, &next)?;
+                updated.push("gloria.toml".to_string());
+            }
+        }
+
+        // package.json + package-lock.json
+        let pkg_path = repo_root.join("package.json");
+        if pkg_path.is_file() {
+            let raw = read_utf8(&pkg_path)?;
             if let Some(next) = replace_first_json_version(&raw, new_version) {
-                write_utf8_no_bom(&p, &next)?;
-                updated.push(rel.to_string());
+                snapshot_for_rollback(backups, &pkg_path)?;
+                write_utf8_no_bom(&pkg_path, &next)?;
+                updated.push("package.json".to_string());
+            }
+            let lock_path = repo_root.join("package-lock.json");
+            if run_lockfile_cmds && lock_path.is_file() {
+                snapshot_for_rollback(backups, &lock_path)?;
+                let (code, _, err, timed_out) = run_capture_in_dir_c(
+                    repo_root,
+                    "npm",
+                    &[
+                        "version",
+                        new_version,
+                        "--no-git-tag-version",
+                        "--allow-same-version",
+                        "--ignore-scripts",
+                    ],
+                    LOCKFILE_TIMEOUT,
+                    cancel,
+                )?;
+                if timed_out || code != Some(0) {
+                    let (c2, _, err2, t2) = run_capture_in_dir_c(
+                        repo_root,
+                        "npm",
+                        &["install", "--package-lock-only", "--ignore-scripts"],
+                        LOCKFILE_TIMEOUT,
+                        cancel,
+                    )?;
+                    if t2 || c2 != Some(0) {
+                        return Err(format!(
+                            "Failed updating package-lock.json: {err} / {err2}"
+                        ));
+                    }
+                }
+                updated.push("package-lock.json".to_string());
             }
         }
-    }
 
-    // Cargo.toml + Cargo.lock
-    for rel in ["src-tauri/Cargo.toml", "Cargo.toml"] {
-        let p = repo_root.join(rel);
-        if p.is_file() {
-            let raw = read_utf8(&p)?;
-            if let Some(next) =
-                replace_toml_section_version(&raw, &["package", "workspace.package"], new_version)
-            {
-                write_utf8_no_bom(&p, &next)?;
-                updated.push(rel.to_string());
+        // tauri.conf.json
+        for rel in ["src-tauri/tauri.conf.json", "tauri.conf.json"] {
+            let p = repo_root.join(rel);
+            if p.is_file() {
+                let raw = read_utf8(&p)?;
+                if let Some(next) = replace_first_json_version(&raw, new_version) {
+                    snapshot_for_rollback(backups, &p)?;
+                    write_utf8_no_bom(&p, &next)?;
+                    updated.push(rel.to_string());
+                }
             }
-            if run_lockfile_cmds {
-                if let Some(cargo_dir) = p.parent() {
-                    if cargo_dir.join("Cargo.lock").is_file() {
-                        let (code, _, err, timed_out) = run_capture_in_dir(
-                            cargo_dir,
-                            "cargo",
-                            &["update", "--workspace", "--offline"],
-                            LOCKFILE_TIMEOUT,
-                        )?;
-                        if timed_out || code != Some(0) {
-                            return Err(format!(
-                                "cargo update --workspace --offline failed in {}: {err}",
-                                cargo_dir.display()
-                            ));
+        }
+
+        // Cargo.toml + Cargo.lock
+        for rel in ["src-tauri/Cargo.toml", "Cargo.toml"] {
+            let p = repo_root.join(rel);
+            if p.is_file() {
+                let raw = read_utf8(&p)?;
+                if let Some(next) =
+                    replace_toml_section_version(&raw, &["package", "workspace.package"], new_version)
+                {
+                    snapshot_for_rollback(backups, &p)?;
+                    write_utf8_no_bom(&p, &next)?;
+                    updated.push(rel.to_string());
+                }
+                if run_lockfile_cmds {
+                    if let Some(cargo_dir) = p.parent() {
+                        let cargo_lock = cargo_dir.join("Cargo.lock");
+                        if cargo_lock.is_file() {
+                            snapshot_for_rollback(backups, &cargo_lock)?;
+                            let (code, _, err, timed_out) = run_capture_in_dir_c(
+                                cargo_dir,
+                                "cargo",
+                                &["update", "--workspace", "--offline"],
+                                LOCKFILE_TIMEOUT,
+                                cancel,
+                            )?;
+                            if timed_out || code != Some(0) {
+                                return Err(format!(
+                                    "cargo update --workspace --offline failed in {}: {err}",
+                                    cargo_dir.display()
+                                ));
+                            }
+                            let lock_rel = if rel.starts_with("src-tauri/") {
+                                "src-tauri/Cargo.lock"
+                            } else {
+                                "Cargo.lock"
+                            };
+                            updated.push(lock_rel.to_string());
                         }
-                        let lock_rel = if rel.starts_with("src-tauri/") {
-                            "src-tauri/Cargo.lock"
-                        } else {
-                            "Cargo.lock"
-                        };
-                        updated.push(lock_rel.to_string());
                     }
                 }
             }
         }
-    }
 
-    // Chrome extension manifest.json (numbers only)
-    let ext_manifest = repo_root.join("manifest.json");
-    if ext_manifest.is_file() {
-        let raw = read_utf8(&ext_manifest)?;
-        if raw.contains("manifest_version") {
-            let numeric = numeric_version_prefix(new_version);
-            if let Some(next) = replace_first_json_version(&raw, &numeric) {
-                write_utf8_no_bom(&ext_manifest, &next)?;
-                updated.push("manifest.json".to_string());
+        // Chrome extension manifest.json (numbers only)
+        let ext_manifest = repo_root.join("manifest.json");
+        if ext_manifest.is_file() {
+            let raw = read_utf8(&ext_manifest)?;
+            if raw.contains("manifest_version") {
+                let numeric = numeric_version_prefix(new_version);
+                if let Some(next) = replace_first_json_version(&raw, &numeric) {
+                    snapshot_for_rollback(backups, &ext_manifest)?;
+                    write_utf8_no_bom(&ext_manifest, &next)?;
+                    updated.push("manifest.json".to_string());
+                }
             }
         }
-    }
 
-    // Android build.gradle / build.gradle.kts
-    let gradle_re = Regex::new(r#"(?m)^(\s*versionName\s*=?\s*")([^"]+)(")"#).map_err(|e| e.to_string())?;
-    for rel in [
-        "android/app/build.gradle",
-        "android/app/build.gradle.kts",
-        "app/build.gradle.kts",
-    ] {
-        let p = repo_root.join(rel);
-        if p.is_file() {
-            let raw = read_utf8(&p)?;
-            if gradle_re.is_match(&raw) {
-                let next = gradle_re
-                    .replace(&raw, |c: &regex::Captures| format!("{}{new_version}{}", &c[1], &c[3]))
+        // Android build.gradle / build.gradle.kts
+        let gradle_re = gradle_version_re();
+        for rel in [
+            "android/app/build.gradle",
+            "android/app/build.gradle.kts",
+            "app/build.gradle.kts",
+        ] {
+            let p = repo_root.join(rel);
+            if p.is_file() {
+                let raw = read_utf8(&p)?;
+                if gradle_re.is_match(&raw) {
+                    let next = gradle_re
+                        .replace(&raw, |c: &regex::Captures| format!("{}{new_version}{}", &c[1], &c[3]))
+                        .into_owned();
+                    snapshot_for_rollback(backups, &p)?;
+                    write_utf8_no_bom(&p, &next)?;
+                    updated.push(rel.to_string());
+                }
+            }
+        }
+
+        // pyproject.toml
+        let py_path = repo_root.join("pyproject.toml");
+        if py_path.is_file() {
+            let raw = read_utf8(&py_path)?;
+            if let Some(next) = replace_toml_section_version(&raw, &["project"], new_version) {
+                snapshot_for_rollback(backups, &py_path)?;
+                write_utf8_no_bom(&py_path, &next)?;
+                updated.push("pyproject.toml".to_string());
+            }
+        }
+
+        // pubspec.yaml
+        let pub_path = repo_root.join("pubspec.yaml");
+        if pub_path.is_file() {
+            let raw = read_utf8(&pub_path)?;
+            let re = pubspec_version_re();
+            if re.is_match(&raw) {
+                let next = re
+                    .replace(&raw, |c: &regex::Captures| format!("{}{new_version}", &c[1]))
                     .into_owned();
-                write_utf8_no_bom(&p, &next)?;
-                updated.push(rel.to_string());
+                snapshot_for_rollback(backups, &pub_path)?;
+                write_utf8_no_bom(&pub_path, &next)?;
+                updated.push("pubspec.yaml".to_string());
             }
         }
-    }
 
-    // pyproject.toml
-    let py_path = repo_root.join("pyproject.toml");
-    if py_path.is_file() {
-        let raw = read_utf8(&py_path)?;
-        if let Some(next) = replace_toml_section_version(&raw, &["project"], new_version) {
-            write_utf8_no_bom(&py_path, &next)?;
-            updated.push("pyproject.toml".to_string());
+        Ok(updated)
+    })();
+
+    if res.is_err() {
+        for (path, original) in backups.drain(..) {
+            let _ = std::fs::write(path, original);
         }
     }
-
-    // pubspec.yaml
-    let pub_path = repo_root.join("pubspec.yaml");
-    if pub_path.is_file() {
-        let raw = read_utf8(&pub_path)?;
-        let re = Regex::new(r"(?m)^(version:\s*)([^\s#]+)").map_err(|e| e.to_string())?;
-        if re.is_match(&raw) {
-            let next = re
-                .replace(&raw, |c: &regex::Captures| format!("{}{new_version}", &c[1]))
-                .into_owned();
-            write_utf8_no_bom(&pub_path, &next)?;
-            updated.push("pubspec.yaml".to_string());
-        }
-    }
-
-    Ok(updated)
+    res
 }
 
-fn existing_workflow_run_ids(repo: &Path, head_sha: &str) -> Vec<u64> {
-    let Ok((Some(0), out, _, false)) = run_capture_in_dir(
+fn existing_workflow_run_ids(
+    repo: &Path,
+    head_sha: &str,
+    cancel: Option<&CancelState<'_>>,
+) -> Result<Vec<u64>, String> {
+    let (code, out, _, timed_out) = run_capture_in_dir_c(
         repo,
         "gh",
         &[
@@ -1754,20 +2104,27 @@ fn existing_workflow_run_ids(repo: &Path, head_sha: &str) -> Vec<u64> {
             "databaseId,headSha",
         ],
         SHORT_TIMEOUT,
-    ) else {
-        return Vec::new();
-    };
-    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&out) else {
-        return Vec::new();
-    };
-    arr.into_iter()
+        cancel,
+    )?;
+    if timed_out || code != Some(0) {
+        return Err("Could not establish the previous GitHub workflow runs.".into());
+    }
+    let arr = serde_json::from_str::<Vec<serde_json::Value>>(&out)
+        .map_err(|e| format!("Invalid workflow run list: {e}"))?;
+    Ok(arr
+        .into_iter()
         .filter(|item| item.get("headSha").and_then(|s| s.as_str()) == Some(head_sha))
         .filter_map(|item| item.get("databaseId").and_then(|v| v.as_u64()))
-        .collect()
+        .collect())
 }
 
-fn find_workflow_run(repo: &Path, head_sha: &str, ignore_ids: &[u64]) -> Option<(u64, Option<String>)> {
-    let (code, out, _, timed_out) = run_capture_in_dir(
+fn find_workflow_run(
+    repo: &Path,
+    head_sha: &str,
+    ignore_ids: &[u64],
+    cancel: Option<&CancelState<'_>>,
+) -> Result<Option<(u64, Option<String>)>, String> {
+    let (code, out, _, timed_out) = run_capture_in_dir_c(
         repo,
         "gh",
         &[
@@ -1781,48 +2138,58 @@ fn find_workflow_run(repo: &Path, head_sha: &str, ignore_ids: &[u64]) -> Option<
             "databaseId,headSha,url",
         ],
         SHORT_TIMEOUT,
-    )
-    .ok()?;
+        cancel,
+    )?;
     if timed_out || code != Some(0) {
-        return None;
+        return Ok(None);
     }
-    let arr: Vec<serde_json::Value> = serde_json::from_str(&out).ok()?;
+    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&out) else {
+        return Ok(None);
+    };
     for item in arr {
         if item.get("headSha").and_then(|s| s.as_str()) == Some(head_sha) {
-            let id = item.get("databaseId").and_then(|v| v.as_u64())?;
+            let Some(id) = item.get("databaseId").and_then(|v| v.as_u64()) else {
+                continue;
+            };
             if ignore_ids.contains(&id) {
                 continue;
             }
             let url = item.get("url").and_then(|v| v.as_str()).map(str::to_string);
-            return Some((id, url));
+            return Ok(Some((id, url)));
         }
     }
-    None
+    Ok(None)
 }
 
-fn fetch_release_details(repo: &Path, tag: &str) -> (Option<String>, Vec<String>) {
-    let Ok((Some(0), out, _, false)) = run_capture_in_dir(
-        repo,
-        "gh",
-        &["release", "view", tag, "--json", "url,assets"],
-        SHORT_TIMEOUT,
-    ) else {
-        return (None, Vec::new());
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&out) else {
-        return (None, Vec::new());
-    };
-    let url = val.get("url").and_then(|u| u.as_str()).map(str::to_string);
-    let assets = val
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    (url, assets)
+pub(crate) fn fetch_release_details(
+    repo: &Path, tag: &str, cancel: Option<&CancelState<'_>>,
+) -> Result<(String, Vec<String>), String> {
+    let out = checked_output(repo, "gh", &["release", "view", tag, "--json", "tagName,isDraft,url,assets"], cancel)?;
+    published_release(&out, tag)
+}
+
+fn published_release(out: &str, tag: &str) -> Result<(String, Vec<String>), String> {
+    #[derive(Deserialize)]
+    struct Asset { name: String }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Published {
+        tag_name: String,
+        is_draft: bool,
+        url: String,
+        assets: Vec<Asset>,
+    }
+    let release: Published = serde_json::from_str(out)
+        .map_err(|e| format!("Cannot verify published release {tag}: {e}"))?;
+    if release.is_draft || release.tag_name != tag || !release.url.starts_with("https://") {
+        return Err(format!("GitHub did not confirm publication of {tag}."));
+    }
+    let assets = release.assets.into_iter().map(|a| a.name)
+        .filter(|name| !name.trim().is_empty()).collect::<Vec<_>>();
+    if assets.is_empty() {
+        return Err(format!("GitHub returned no assets for {tag}."));
+    }
+    Ok((release.url, assets))
 }
 
 pub fn diagnose_failure(error: &str, log_lines: &[String], version: &str) -> ReleaseFailureDiagnosis {
@@ -1858,7 +2225,14 @@ pub fn diagnose_failure(error: &str, log_lines: &[String], version: &str) -> Rel
         };
     }
 
-    if lower.contains("cargo fmt failed") || lower.contains("diff in ") {
+    static FMT_DIFF_RE: OnceLock<Regex> = OnceLock::new();
+    let fmt_diff_re = FMT_DIFF_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bdiff in [^\n]+\.rs at line \d+").expect("valid fmt diff regex")
+    });
+    if lower.contains("cargo fmt failed")
+        || lower.contains("cargo fmt --check")
+        || fmt_diff_re.is_match(&joined)
+    {
         return ReleaseFailureDiagnosis {
             category: "cargo_fmt".to_string(),
             summary: "Rust formatting check (cargo fmt) failed.".to_string(),
@@ -1868,9 +2242,14 @@ pub fn diagnose_failure(error: &str, log_lines: &[String], version: &str) -> Rel
         };
     }
 
+    static LOCKFILE_RE: OnceLock<Regex> = OnceLock::new();
+    let lockfile_re = LOCKFILE_RE.get_or_init(|| {
+        Regex::new(r"(?i)lock\s*file[^\n]*needs to be updated").expect("valid lockfile regex")
+    });
     if lower.contains("cannot update the lock file")
         || lower.contains("cargo.lock needs to be updated")
-        || (lower.contains("--locked") && lower.contains("cargo"))
+        || lower.contains("failed to update lockfile")
+        || lockfile_re.is_match(&joined)
         || lower.contains("npm ci` can only install packages when your package.json and package-lock.json")
     {
         return ReleaseFailureDiagnosis {
@@ -1949,18 +2328,11 @@ pub fn start(app: AppHandle, req: ReleaseRequest) -> Result<ReleaseStarted, Stri
 
     let current_pid = Arc::new(Mutex::new(None));
     let cancelled = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = running().lock() {
-        map.insert(
-            run_id.clone(),
-            ReleaseHandle {
-                current_pid: current_pid.clone(),
-                cancelled: cancelled.clone(),
-            },
-        );
-    }
+    register_release(&run_id, &repo, current_pid.clone(), cancelled.clone())?;
+
     let sink: Sink = Arc::new(TauriSink(app));
     std::thread::spawn(move || {
-        let _ = run_blocking(sink, req, cancelled, current_pid);
+        let _ = run_blocking_inner(sink, req, cancelled, current_pid, true);
     });
 
     Ok(ReleaseStarted {
@@ -1976,18 +2348,20 @@ pub fn run_blocking(
     cancelled: Arc<AtomicBool>,
     current_pid: Arc<Mutex<Option<u32>>>,
 ) -> ReleaseOutcome {
+    run_blocking_inner(app, req, cancelled, current_pid, false)
+}
+
+fn run_blocking_inner(
+    app: Sink,
+    req: ReleaseRequest,
+    cancelled: Arc<AtomicBool>,
+    current_pid: Arc<Mutex<Option<u32>>>,
+    already_registered: bool,
+) -> ReleaseOutcome {
     let run_id = req.run_id.trim().to_string();
     let repo = PathBuf::from(req.repo_path.trim());
     let new_version = normalize_version(&req.version);
-    if let Ok(mut map) = running().lock() {
-        map.insert(
-            run_id.clone(),
-            ReleaseHandle {
-                current_pid: current_pid.clone(),
-                cancelled: cancelled.clone(),
-            },
-        );
-    }
+    let mut registered = already_registered;
 
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let run_local_check = req.run_local_check;
@@ -2001,23 +2375,51 @@ pub fn run_blocking(
     let mut release_url: Option<String> = None;
     let mut assets: Vec<String> = Vec::new();
     let mut created_files: Vec<String> = Vec::new();
+    let mut pre_fix_files: Vec<String> = Vec::new();
     let mut current_step = "preflight";
+    let mut backups = Vec::new();
+    let mut release_contents = HashMap::new();
     let recent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cancel_state = CancelState {
+        current_pid: &current_pid,
+        cancelled: &cancelled,
+    };
 
     let result: Result<(), String> = (|| {
+        if !registered {
+            register_release(&run_id, &repo, current_pid.clone(), cancelled.clone())?;
+            registered = true;
+        }
         if !repo.is_dir() {
             return Err(format!("Repository folder '{}' does not exist.", repo.display()));
         }
         validate_version(&new_version)?;
         // 1. Preflight
-        emit_step(&app, &run_id, "preflight", "running", None);
-        let dirty_before = porcelain_paths(&repo);
+        emit_step(&app, &run_id, "preflight", "running", None, None);
         emit_log(&app, &run_id, "info", "Running preflight checks...".to_string());
         let mut pre = preflight(&repo)?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Cancelled.".to_string());
+        }
         old_version = pre.current_version.clone();
         if !pre.blockers.is_empty() {
             return Err(pre.blockers.join(" "));
         }
+        // Check whether tag v{new_version} already exists on GitHub BEFORE mutating disk via bootstrap.
+        let tag = format!("v{new_version}");
+        if pre.existing_tags.iter().any(|existing| existing == &tag) {
+            return Err(format!("Release {tag} already exists on GitHub."));
+        }
+        let (code, _, err, timeout) = run_capture_in_dir_c(
+            &repo, "gh", &["release", "view", &tag], SHORT_TIMEOUT, Some(&cancel_state),
+        )?;
+        ensure_unpublished(&tag, code, &err, timeout)?;
+        if current_branch(&repo)? != "main" {
+            return Err("Release branch changed during preflight.".into());
+        }
+        let dirty_before = porcelain_paths_c(&repo, Some(&cancel_state))?;
+        protect_release_files(&dirty_before, pre.is_gloria_setup, pre_fix.as_deref() == Some("cargo_fmt"))?;
+        let head_before = checked_output(&repo, "git", &["rev-parse", "HEAD"], Some(&cancel_state))?;
         if pre.needs_bootstrap && !pre.is_gloria_setup {
             emit_log(
                 &app,
@@ -2032,12 +2434,6 @@ pub fn run_blocking(
             created_files.extend(created);
             pre.has_gloria_toml = repo.join("gloria.toml").is_file();
         }
-        let tag = format!("v{new_version}");
-        if let Ok((Some(0), _, _, false)) =
-            run_capture_in_dir(&repo, "gh", &["release", "view", &tag], SHORT_TIMEOUT)
-        {
-            return Err(format!("Release {tag} already exists on GitHub."));
-        }
         emit_step(
             &app,
             &run_id,
@@ -2048,6 +2444,7 @@ pub fn run_blocking(
                 old_version.as_deref().unwrap_or("none"),
                 new_version
             )),
+            None,
         );
 
         // Optional deterministic pre-fix before bumping/committing
@@ -2055,28 +2452,48 @@ pub fn run_blocking(
             match fix.as_str() {
                 "cargo_fmt" => {
                     emit_log(&app, &run_id, "info", "Applying deterministic fix: cargo fmt --all...".to_string());
-                    let fmt_dir = if repo.join("src-tauri/Cargo.toml").is_file() {
-                        repo.join("src-tauri")
-                    } else {
-                        repo.clone()
-                    };
-                    let code = run_streaming(
-                        &app,
-                        &run_id,
-                        &current_pid,
-                        &cancelled,
-                        &recent,
-                        &fmt_dir,
-                        "cargo",
-                        &["fmt", "--all"],
-                    )?;
-                    if code != 0 {
-                        return Err(format!("cargo fmt --all failed (exit {code})."));
+                    let mut fmt_dirs: Vec<PathBuf> = Vec::new();
+                    if repo.join("Cargo.toml").is_file() {
+                        fmt_dirs.push(repo.clone());
                     }
+                    if repo.join("src-tauri/Cargo.toml").is_file() {
+                        fmt_dirs.push(repo.join("src-tauri"));
+                    }
+                    if fmt_dirs.is_empty() {
+                        fmt_dirs.push(repo.clone());
+                    }
+                    for fmt_dir in &fmt_dirs {
+                        let code = run_streaming(
+                            &app,
+                            &run_id,
+                            &current_pid,
+                            &cancelled,
+                            &recent,
+                            fmt_dir,
+                            "cargo",
+                            &["fmt", "--all"],
+                        )?;
+                        if code != 0 {
+                            return Err(format!("cargo fmt --all failed (exit {code})."));
+                        }
+                    }
+                    // Only consider tracked Rust sources changed during the formatter.
+                    let (code, changed, _, timeout) = run_capture_raw_in_dir(
+                        &repo, "git", &["diff", "--name-only", "-z", "--", "*.rs"],
+                        SHORT_TIMEOUT, Some(&cancel_state),
+                    )?;
+                    if timeout || code != Some(0) || changed.len() >= MAX_CAPTURE_BYTES {
+                        return Err("Cannot verify formatted Rust files.".into());
+                    }
+                    pre_fix_files.extend(changed.split(|b| *b == 0).filter(|p| !p.is_empty())
+                        .map(|p| String::from_utf8_lossy(p).into_owned()));
                 }
                 "refresh_lockfiles" => {
                     emit_log(&app, &run_id, "info", "Applying deterministic fix: refreshing lockfiles...".to_string());
-                    for dir in [&repo, &repo.join("src-tauri")] {
+                    for (rel_lock, dir) in [
+                        ("Cargo.lock", repo.clone()),
+                        ("src-tauri/Cargo.lock", repo.join("src-tauri")),
+                    ] {
                         if dir.join("Cargo.lock").is_file() {
                             let code = run_streaming(
                                 &app,
@@ -2084,13 +2501,14 @@ pub fn run_blocking(
                                 &current_pid,
                                 &cancelled,
                                 &recent,
-                                dir,
+                                &dir,
                                 "cargo",
                                 &["update", "--workspace", "--offline"],
                             )?;
                             if code != 0 {
                                 return Err(format!("cargo update --workspace --offline failed (exit {code})."));
                             }
+                            pre_fix_files.push(rel_lock.to_string());
                         }
                     }
                     if repo.join("package-lock.json").is_file() {
@@ -2102,11 +2520,12 @@ pub fn run_blocking(
                             &recent,
                             &repo,
                             "npm",
-                            &["install", "--package-lock-only"],
+                            &["install", "--package-lock-only", "--ignore-scripts"],
                         )?;
                         if code != 0 {
                             return Err(format!("npm install --package-lock-only failed (exit {code})."));
                         }
+                        pre_fix_files.push("package-lock.json".to_string());
                     }
                 }
                 _ => {}
@@ -2115,16 +2534,16 @@ pub fn run_blocking(
 
         // 2. Bump
         current_step = "bump";
-        emit_step(&app, &run_id, "bump", "running", None);
+        emit_step(&app, &run_id, "bump", "running", None, None);
         emit_log(
             &app,
             &run_id,
             "info",
             "Bumping version manifests and lockfiles...".to_string(),
         );
-        let bumped = bump_version_files(&repo, &new_version, true)?;
+        let bumped = bump_version_files_c(&repo, &new_version, true, Some(&cancel_state), &mut backups)?;
         if bumped.is_empty() {
-            emit_log(&app, &run_id, "info", "No version files found to bump.".to_string());
+            return Err("No supported version files found to bump.".into());
         } else {
             for f in &bumped {
                 emit_log(&app, &run_id, "info", format!("Bumped {f} -> {new_version}"));
@@ -2136,15 +2555,30 @@ pub fn run_blocking(
             "bump",
             "done",
             Some(format!("{} file(s)", bumped.len())),
+            None,
         );
+
+        let mut to_add = bumped;
+        to_add.append(&mut created_files);
+        to_add.append(&mut pre_fix_files);
+        to_add.sort();
+        to_add.dedup();
+        for path in &to_add {
+            let full = repo.join(path);
+            let bytes = std::fs::read(&full).map_err(|e| format!("Cannot snapshot {path}: {e}"))?;
+            release_contents.insert(full, bytes);
+        }
 
         // 3. Validate gloria.toml (+ optional local check.bat)
         current_step = "validate";
         let check_bat = repo.join("gloriaTools/check.bat");
         let has_gloria_check = pre.has_gloria_toml && !pre.is_gloria_setup;
-        let has_local_check = run_local_check && check_bat.is_file();
+        if run_local_check && !check_bat.is_file() {
+            return Err("The requested gloriaTools/check.bat is missing.".into());
+        }
+        let has_local_check = run_local_check;
         if has_gloria_check || has_local_check {
-            emit_step(&app, &run_id, "validate", "running", None);
+            emit_step(&app, &run_id, "validate", "running", None, None);
             if has_gloria_check {
                 let code = run_streaming(
                     &app,
@@ -2184,33 +2618,27 @@ pub fn run_blocking(
                     return Err(format!("gloriaTools/check.bat failed (exit {code})."));
                 }
             }
-            emit_step(&app, &run_id, "validate", "done", Some("Validated".to_string()));
+            emit_step(&app, &run_id, "validate", "done", Some("Validated".to_string()), None);
         } else {
-            emit_step(&app, &run_id, "validate", "skipped", Some("No gloria.toml".to_string()));
+            emit_step(&app, &run_id, "validate", "skipped", Some("No gloria.toml".to_string()), None);
         }
 
         // 4. Commit & push
         current_step = "push";
-        emit_step(&app, &run_id, "push", "running", None);
-        // Stage only what this run changed: bumped and generated files plus files that
-        // were clean before the run (pre-fixes, lockfiles). Earlier uncommitted work stays out.
-        let mut to_add: Vec<String> = bumped.iter().chain(created_files.iter()).cloned().collect();
-        for f in porcelain_paths(&repo) {
-            if !dirty_before.contains(&f) {
-                to_add.push(f);
+        emit_step(&app, &run_id, "push", "running", None, None);
+        // Never sweep new worktree changes into the release commit.
+        if current_branch(&repo)? != "main"
+            || checked_output(&repo, "git", &["rev-parse", "HEAD"], Some(&cancel_state))? != head_before
+        {
+            return Err("Branch or HEAD changed during validation. Release stopped.".into());
+        }
+        for (path, bytes) in &release_contents {
+            if std::fs::read(path).ok().as_ref() != Some(bytes) {
+                return Err(format!("{} changed during validation. Release stopped.", path.display()));
             }
         }
-        to_add.sort();
-        to_add.dedup();
-        let left_out = dirty_before.iter().filter(|f| !to_add.contains(f)).count();
-        if left_out > 0 {
-            emit_log(
-                &app,
-                &run_id,
-                "info",
-                format!("Leaving {left_out} earlier uncommitted change(s) out of the release commit."),
-            );
-        }
+        // Once staging starts, never restore files underneath Git.
+        backups.clear();
         if !to_add.is_empty() {
             let mut add_args: Vec<&str> = vec!["add", "--"];
             add_args.extend(to_add.iter().map(String::as_str));
@@ -2218,35 +2646,48 @@ pub fn run_blocking(
             if add_code != 0 {
                 return Err(format!("git add failed (exit {add_code})."));
             }
-        }
 
-        let diff_quiet = run_capture_in_dir(&repo, "git", &["diff", "--cached", "--quiet"], SHORT_TIMEOUT)?;
-        if diff_quiet.0 != Some(0) {
-            let commit_msg = if retry_same_version {
-                match pre_fix.as_deref() {
-                    Some("cargo_fmt") => format!("Fix formatting so the {new_version} release builds."),
-                    Some("refresh_lockfiles") => format!("Fix lockfiles so the {new_version} release builds."),
-                    Some("resync_versions") => format!("Sync version manifests so the {new_version} release builds."),
-                    _ => format!("Fix release build for {new_version}."),
+            let mut diff_args: Vec<&str> = vec!["diff", "--cached", "--quiet", "--"];
+            diff_args.extend(to_add.iter().map(String::as_str));
+            let diff_quiet = run_capture_in_dir_c(&repo, "git", &diff_args, SHORT_TIMEOUT, Some(&cancel_state))?;
+            if diff_quiet.3 || !matches!(diff_quiet.0, Some(0 | 1)) {
+                return Err(format!("Cannot check staged release files: {}", diff_quiet.2));
+            }
+            if diff_quiet.0 == Some(1) {
+                let commit_msg = if retry_same_version {
+                    match pre_fix.as_deref() {
+                        Some("cargo_fmt") => format!("Fix formatting so the {new_version} release builds."),
+                        Some("refresh_lockfiles") => format!("Fix lockfiles so the {new_version} release builds."),
+                        Some("resync_versions") => format!("Sync version manifests so the {new_version} release builds."),
+                        _ => format!("Fix release build for {new_version}."),
+                    }
+                } else {
+                    match &note {
+                        Some(n) => format!("Release {new_version}: {}.", n.trim_end_matches('.')),
+                        None => format!("Release {new_version}."),
+                    }
+                };
+                let commit_msg = match (retry_same_version, &note) {
+                    (true, Some(text)) => format!("{} {}", commit_msg, text),
+                    _ => commit_msg,
+                };
+                let mut commit_args: Vec<&str> = vec!["commit", "--only", "-m", &commit_msg, "--"];
+                commit_args.extend(to_add.iter().map(String::as_str));
+                let c_code = run_streaming(
+                    &app,
+                    &run_id,
+                    &current_pid,
+                    &cancelled,
+                    &recent,
+                    &repo,
+                    "git",
+                    &commit_args,
+                )?;
+                if c_code != 0 {
+                    return Err(format!("git commit failed (exit {c_code})."));
                 }
             } else {
-                match &note {
-                    Some(n) => format!("Release {new_version}: {}.", n.trim_end_matches('.')),
-                    None => format!("Release {new_version}."),
-                }
-            };
-            let c_code = run_streaming(
-                &app,
-                &run_id,
-                &current_pid,
-                &cancelled,
-                &recent,
-                &repo,
-                "git",
-                &["commit", "-m", &commit_msg],
-            )?;
-            if c_code != 0 {
-                return Err(format!("git commit failed (exit {c_code})."));
+                emit_log(&app, &run_id, "info", "No release file changes to commit; pushing existing HEAD.".to_string());
             }
         } else {
             emit_log(&app, &run_id, "info", "Working tree clean; pushing existing HEAD.".to_string());
@@ -2265,18 +2706,33 @@ pub fn run_blocking(
         if push_code != 0 {
             return Err(format!("git push origin main failed (exit {push_code})."));
         }
-        emit_step(&app, &run_id, "push", "done", Some("origin/main".to_string()));
+        emit_step(&app, &run_id, "push", "done", Some("origin/main".to_string()), None);
 
         // 5. Dispatch workflow & match headSha
         current_step = "dispatch";
-        emit_step(&app, &run_id, "dispatch", "running", None);
-        let (_, head_out, _, _) =
-            run_capture_in_dir(&repo, "git", &["rev-parse", "HEAD"], SHORT_TIMEOUT)?;
+        emit_step(&app, &run_id, "dispatch", "running", None, None);
+        let (head_code, head_out, head_err, head_timed_out) = run_capture_in_dir_c(
+            &repo,
+            "git",
+            &["rev-parse", "HEAD"],
+            SHORT_TIMEOUT,
+            Some(&cancel_state),
+        )?;
+        if head_timed_out {
+            return Err("git rev-parse HEAD timed out.".to_string());
+        }
+        if head_code != Some(0) {
+            return Err(format!(
+                "git rev-parse HEAD failed (exit {}): {}",
+                head_code.unwrap_or(-1),
+                head_err.trim()
+            ));
+        }
         let head_sha = head_out.trim().to_string();
         if head_sha.is_empty() {
             return Err("Could not read git rev-parse HEAD.".to_string());
         }
-        let prior_run_ids = existing_workflow_run_ids(&repo, &head_sha);
+        let prior_run_ids = existing_workflow_run_ids(&repo, &head_sha, Some(&cancel_state))?;
 
         let wf_code = run_streaming(
             &app,
@@ -2299,7 +2755,7 @@ pub fn run_blocking(
                 return Err("Cancelled.".to_string());
             }
             std::thread::sleep(Duration::from_secs(3));
-            if let Some((id, url)) = find_workflow_run(&repo, &head_sha, &prior_run_ids) {
+            if let Some((id, url)) = find_workflow_run(&repo, &head_sha, &prior_run_ids, Some(&cancel_state))? {
                 found_run_id = Some(id);
                 run_url = url;
                 break;
@@ -2311,17 +2767,38 @@ pub fn run_blocking(
         if let Some(ref url) = run_url {
             emit_log(&app, &run_id, "info", format!("Workflow run #{wf_run_id}: {url}"));
         }
-        emit_step(&app, &run_id, "dispatch", "done", Some(format!("#{wf_run_id}")));
+        emit_step(
+            &app,
+            &run_id,
+            "dispatch",
+            "done",
+            Some(format!("#{wf_run_id}")),
+            run_url.as_deref(),
+        );
         workflow_run_id = Some(wf_run_id);
         if !watch {
-            emit_step(&app, &run_id, "watch", "skipped", Some("Not watching".to_string()));
-            emit_step(&app, &run_id, "report", "skipped", None);
+            emit_step(
+                &app,
+                &run_id,
+                "watch",
+                "skipped",
+                Some("Not watching".to_string()),
+                run_url.as_deref(),
+            );
+            emit_step(&app, &run_id, "report", "skipped", None, run_url.as_deref());
             return Ok(());
         }
 
         // 6. Watch workflow
         current_step = "watch";
-        emit_step(&app, &run_id, "watch", "running", Some("Building on GitHub Actions...".to_string()));
+        emit_step(
+            &app,
+            &run_id,
+            "watch",
+            "running",
+            Some("Building on GitHub Actions...".to_string()),
+            run_url.as_deref(),
+        );
         let wf_id_str = wf_run_id.to_string();
         let watch_code = run_streaming(
             &app,
@@ -2334,11 +2811,12 @@ pub fn run_blocking(
             &["run", "watch", &wf_id_str, "--exit-status", "--interval", "15"],
         )?;
         if watch_code != 0 {
-            if let Ok((_, log_out, _, _)) = run_capture_in_dir(
+            if let Ok((_, log_out, _, _)) = run_capture_in_dir_c(
                 &repo,
                 "gh",
                 &["run", "view", &wf_id_str, "--log-failed"],
                 SHORT_TIMEOUT,
+                Some(&cancel_state),
             ) {
                 let lines: Vec<&str> = log_out.lines().collect();
                 let tail_start = lines.len().saturating_sub(60);
@@ -2350,35 +2828,51 @@ pub fn run_blocking(
             }
             return Err(format!("GitHub Actions run #{wf_run_id} failed (exit {watch_code})."));
         }
-        emit_step(&app, &run_id, "watch", "done", Some("CI passed".to_string()));
+        emit_step(&app, &run_id, "watch", "done", Some("CI passed".to_string()), run_url.as_deref());
 
         // 7. Report live release
         current_step = "report";
-        emit_step(&app, &run_id, "report", "running", None);
-        let (rel_url, rel_assets) = fetch_release_details(&repo, &tag);
-        release_url = rel_url;
+        emit_step(&app, &run_id, "report", "running", None, run_url.as_deref());
+        let (rel_url, rel_assets) = fetch_release_details(&repo, &tag, Some(&cancel_state))?;
+        emit_log(&app, &run_id, "info", format!("Release live: {rel_url}"));
+        release_url = Some(rel_url);
         assets = rel_assets;
-
-        if let Some(ref url) = release_url {
-            emit_log(&app, &run_id, "info", format!("Release live: {url}"));
-        }
         if !assets.is_empty() {
             emit_log(&app, &run_id, "info", format!("Assets: {}", assets.join(", ")));
         }
         if pre.is_gloria_setup {
-            if let Ok((Some(0), npm_v, _, false)) =
-                run_capture_in_dir(&repo, "npm", &["view", "gloria-setup", "version"], SHORT_TIMEOUT)
-            {
+            if let Ok((Some(0), npm_v, _, false)) = run_capture_in_dir_c(
+                &repo,
+                "npm",
+                &["view", "gloria-setup", "version"],
+                SHORT_TIMEOUT,
+                Some(&cancel_state),
+            ) {
                 emit_log(&app, &run_id, "info", format!("npm gloria-setup: {}", npm_v.trim()));
             }
         }
-        emit_step(&app, &run_id, "report", "done", Some(tag));
+        emit_step(&app, &run_id, "report", "done", Some(tag), run_url.as_deref());
 
         Ok(())
     })();
 
-    if let Ok(mut map) = running().lock() {
-        map.remove(&run_id);
+    if result.is_err() {
+        for (path, original) in backups {
+            // Restore only the exact bytes we wrote. A concurrent edit belongs to the user.
+            if let Some(expected) = release_contents.get(&path) {
+                if std::fs::read(&path).ok().as_ref() == Some(expected) {
+                    if let Err(err) = std::fs::write(&path, original) {
+                        emit_log(&app, &run_id, "err", format!("Cannot restore {}: {err}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    if registered {
+        running()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&run_id);
     }
 
     let is_cancelled = cancelled.load(Ordering::Relaxed);
@@ -2388,10 +2882,17 @@ pub fn run_blocking(
             let diag = if is_cancelled {
                 None
             } else {
-                let snapshot = recent.lock().map(|b| b.clone()).unwrap_or_default();
+                let snapshot = recent.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 Some(diagnose_failure(&err, &snapshot, &new_version))
             };
-            emit_step(&app, &run_id, current_step, "failed", Some(err.clone()));
+            emit_step(
+                &app,
+                &run_id,
+                current_step,
+                "failed",
+                Some(err.clone()),
+                run_url.as_deref(),
+            );
             emit_log(&app, &run_id, "err", err.clone());
             (false, Some(err), diag)
         }
@@ -2481,7 +2982,41 @@ mod tests {
     }
 
     #[test]
+    fn verifies_release_metadata_before_reporting_success() {
+        let live = r#"{"tagName":"v1.0.1","isDraft":false,"url":"https://example.org/release","assets":[{"name":"demo.zip"}]}"#;
+        assert!(published_release(live, "v1.0.1").is_ok());
+        assert!(published_release(live, "v1.0.2").is_err());
+        assert!(published_release(&live.replace("false", "true"), "v1.0.1").is_err());
+        assert!(published_release(&live.replace("demo.zip", ""), "v1.0.1").is_err());
+        assert!(published_release(&live.replace("https://example.org/release", ""), "v1.0.1").is_err());
+        assert!(published_release("{}", "v1.0.1").is_err());
+    }
+
+    #[test]
+    fn only_confirmed_absence_permits_new_release() {
+        assert!(ensure_unpublished("v1", Some(1), "release not found", false).is_ok());
+        for (status, err, timeout) in [
+            (Some(1), "authentication failed", false), (Some(0), "", false),
+            (None, "", true), (Some(1), "release not found", true), (Some(1), "", false),
+        ] {
+            assert!(ensure_unpublished("v1", status, err, timeout).is_err());
+        }
+    }
+
+    #[test]
+    fn protects_existing_release_inputs_before_writes() {
+        for path in ["package.json", "src-tauri/Cargo.lock", ".github/workflows/release.yml", "Gloria.toml"] {
+            assert!(protect_release_files(&[path.into()], false, false).is_err());
+        }
+        assert!(protect_release_files(&["notes.md".into()], false, false).is_ok());
+        assert!(protect_release_files(&["src/main.rs".into()], false, true).is_err());
+    }
+
+    #[test]
     fn normalizes_and_validates_versions() {
+        for bad in ["1.0.1-..", "01.0.0", "1.0.0-01", "1.0.0-a.", "vv1.0.0"] {
+            assert!(validate_version(&normalize_version(bad)).is_err(), "{bad}");
+        }
         assert_eq!(normalize_version("  v1.2.3 "), "1.2.3");
         assert!(validate_version("1.2.3").is_ok());
         assert!(validate_version("1.2.3-alpha.1").is_ok());
@@ -2657,7 +3192,84 @@ mod tests {
         assert!(wf_raw.contains("GloriaSetup/.github/workflows/app-check.yml@v0"));
         assert!(wf_raw.contains("GloriaSetup/.github/workflows/app-release.yml@v0"));
         assert!(wf_raw.contains("festina-lente.exe"));
+        // C1 regression guard: PowerShell $vars must not be stripped by Regex::replace.
+        assert!(wf_raw.contains("$ErrorActionPreference = \"Stop\""));
+        assert!(wf_raw.contains("$bin = 'src-tauri\\target\\release\\festina-lente.exe'"));
+        assert!(wf_raw.contains("Copy-Item $bin 'stage\\festina-lente.exe'"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnose_failure_does_not_false_positive_locked_test_or_generic_diff() {
+        let test_fail = diagnose_failure(
+            "GitHub Actions run #9 failed (exit 1).",
+            &[
+                "Run cargo test --manifest-path src-tauri/Cargo.toml --locked".to_string(),
+                "error[E0308]: mismatched types in src/main.rs:42".to_string(),
+                "test result: FAILED. 0 passed; 1 failed".to_string(),
+            ],
+            "0.2.0",
+        );
+        assert_eq!(test_fail.category, "ci_error");
+        assert_ne!(test_fail.category, "lockfile");
+
+        let real_lockfile = diagnose_failure(
+            "GitHub Actions run #10 failed (exit 1).",
+            &["error: the lock file Cargo.lock needs to be updated but --locked was passed".to_string()],
+            "0.2.0",
+        );
+        assert_eq!(real_lockfile.category, "lockfile");
+
+        let generic_diff = diagnose_failure(
+            "GitHub Actions run #11 failed (exit 1).",
+            &["Found diff in snapshot output for widget test".to_string()],
+            "0.2.0",
+        );
+        assert_eq!(generic_diff.category, "ci_error");
+        assert_ne!(generic_diff.category, "cargo_fmt");
+    }
+
+    #[test]
+    fn toml_escape_and_data_folders_produce_valid_toml() {
+        assert_eq!(toml_escape("a\x07b\"c\\d"), "a\\u0007b\\\"c\\\\d");
+        assert_eq!(toml_data_folder(r"%APPDATA%\MyApp"), r"'%APPDATA%\MyApp'");
+        let quoted = toml_data_folder(r"%APPDATA%\O'Brien");
+        assert_eq!(quoted, "\"%APPDATA%\\\\O'Brien\"");
+        let parsed: toml::Value = format!("data_folders = [{quoted}]").parse().unwrap();
+        assert_eq!(
+            parsed["data_folders"][0].as_str(),
+            Some(r"%APPDATA%\O'Brien")
+        );
+    }
+
+    #[test]
+    fn toml_scanner_handles_comments_array_tables_and_single_quotes() {
+        let raw = "[package] # main crate\nname = 'demo'\nversion = '0.3.0'\n\n[[bin]]\nname = 'demo'\nversion = '9.9.9'\n";
+        assert_eq!(read_toml_section_version(raw, &["package"]).as_deref(), Some("0.3.0"));
+        let bumped = replace_toml_section_version(raw, &["package"], "0.3.1").unwrap();
+        assert!(bumped.contains("version = '0.3.1'"));
+        assert!(bumped.contains("[[bin]]\nname = 'demo'\nversion = '9.9.9'"));
+    }
+
+    #[test]
+    fn parse_porcelain_z_handles_leading_spaces_and_renames() {
+        let raw = b" M src/main.rs\0R  new name.rs\0old name.rs\0?? untracked.txt\0";
+        assert_eq!(
+            parse_porcelain_z(raw),
+            vec!["src/main.rs", "new name.rs", "untracked.txt"]
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_artifact_names_and_excludes_git_stage_in_extension() {
+        let dir = make_temp_dir("ext-safe");
+        fs::write(dir.join("manifest.json"), r#"{"manifest_version":3,"version":"1.0.0"}"#).unwrap();
+        assert!(build_steps_for_stack(&dir, "bad$(calc)", "ok.exe", AppStack::Extension).is_err());
+        assert!(build_steps_for_stack(&dir, "OkRepo", "bad'exe.exe", AppStack::Tauri).is_err());
+        let steps = build_steps_for_stack(&dir, "OkExt", "OkExt.exe", AppStack::Extension).unwrap();
+        assert!(steps.contains("Where-Object { $_.Name -notin @('.git', 'stage') }"));
+        assert!(steps.contains("Join-Path 'stage' ('OkExt-' + $env:VERSION + '.zip')"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -21,6 +21,14 @@ export class ErrorBoundary extends React.Component<
     };
   }
 
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error("Gloria render error:", error, info.componentStack);
+  }
+
+  private handleReset = () => {
+    this.setState({ hasError: false, message: "" });
+  };
+
   render() {
     if (this.state.hasError) {
       return (
@@ -44,13 +52,22 @@ export class ErrorBoundary extends React.Component<
           <p style={{ margin: 0, color: "#a1a1aa", maxWidth: "480px", fontSize: "13px" }}>
             {this.state.message || "An unexpected UI error occurred."}
           </p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => window.location.reload()}
-          >
-            Reload Interface
-          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={this.handleReset}
+            >
+              Try Again
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => window.location.reload()}
+            >
+              Reload Interface
+            </button>
+          </div>
         </div>
       );
     }

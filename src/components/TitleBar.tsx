@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Copy,
@@ -9,8 +9,9 @@ import {
   Square,
   X,
 } from "lucide-react";
-import gloriaIcon from "../assets/gloria.png";
+import gloriaIcon from "../assets/gloria-avatar.png";
 import { useAppVersion } from "../hooks/useAppVersion";
+import { clearDirtyEditors, confirmDiscard } from "../hooks/useUnsavedGuard";
 import type { BackgroundQuery } from "./QueriesModal";
 
 interface TitleBarProps {
@@ -24,7 +25,7 @@ interface TitleBarProps {
   onReplaySplash: () => void;
 }
 
-export function TitleBar({
+export const TitleBar = memo(function TitleBar({
   fingerprint,
   masterInSync,
   installing,
@@ -40,6 +41,7 @@ export function TitleBar({
   useEffect(() => {
     const win = getCurrentWindow();
     let mounted = true;
+    let resizeTimer: number | null = null;
 
     const refresh = async () => {
       try {
@@ -50,13 +52,22 @@ export function TitleBar({
       }
     };
 
-    refresh();
+    void refresh();
     const unlistenPromise = win.onResized(() => {
-      refresh();
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+      }
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        void refresh();
+      }, 120);
     });
 
     return () => {
       mounted = false;
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+      }
       unlistenPromise.then((u) => u()).catch(() => {});
     };
   }, []);
@@ -69,6 +80,12 @@ export function TitleBar({
     } catch {
       // ignore outside Tauri
     }
+  };
+
+  const handleClose = () => {
+    if (!confirmDiscard()) return;
+    clearDirtyEditors();
+    getCurrentWindow().close().catch(() => {});
   };
 
   return (
@@ -171,7 +188,7 @@ export function TitleBar({
             type="button"
             className="win-btn close"
             aria-label="Close"
-            onClick={() => getCurrentWindow().close().catch(() => {})}
+            onClick={handleClose}
           >
             <X size={14} />
           </button>
@@ -179,4 +196,4 @@ export function TitleBar({
       </div>
     </header>
   );
-}
+});

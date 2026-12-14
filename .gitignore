@@ -1,7 +1,8 @@
 # Gloria files
-gloriaTools/
+# (Brain tracks its own gloriaTools/ scripts; other repos inherit gloriaTools/ ignore via templates/gitignore)
 AGENTS.md
 CLAUDE.md
+.claude/settings.local.json
 
 # OS files
 .DS_Store
@@ -91,7 +92,6 @@ compile_commands.json
 
 # Java / Kotlin / Android / Gradle
 .gradle/
-**/build/
 local.properties
 *.class
 *.jar
@@ -103,5 +103,4 @@ coverage/
 .nyc_output/
 
 # --- Repo-specific (kept by Brain) ---
-desktop.ini
 scripts/.cache/

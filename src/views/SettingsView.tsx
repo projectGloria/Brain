@@ -126,6 +126,7 @@ export function SettingsView({
             <input
               type="text"
               className="input selectable"
+              aria-label="Brain source repository path"
               value={brainRepoPath}
               onChange={(e) => setBrainRepoPath(e.target.value)}
               placeholder="e.g. C:\Users\you\Desktop\projectGloria\Brain"
@@ -184,6 +185,7 @@ export function SettingsView({
                       setScanRoots((prev) => prev.filter((item) => item !== root))
                     }
                     title="Remove scan root"
+                    aria-label={`Remove scan root ${root}`}
                   >
                     <Trash2 size={12} />
                   </button>
@@ -230,6 +232,7 @@ export function SettingsView({
                       setCustomRepos((prev) => prev.filter((item) => item !== repo))
                     }
                     title="Remove custom repo"
+                    aria-label={`Remove custom repository ${repo}`}
                   >
                     <Trash2 size={12} />
                   </button>
@@ -242,7 +245,7 @@ export function SettingsView({
         <section className="settings-card">
           <h2 className="settings-card-title">Master Brain &amp; Tool Skill Targets</h2>
           <p className="settings-card-desc">
-            Read-only locations managed by Compile &amp; Install.
+            Read-only locations managed by Compile &amp; Deploy.
           </p>
 
           <div className="path-chip-list">

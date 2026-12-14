@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -18,7 +19,24 @@ from fontTools.varLib.instancer import instantiateVariableFont
 from PIL import Image, ImageDraw, ImageFont
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SOURCE_TTF = Path(r"C:\Windows\Fonts\CascadiaCode.ttf")
+def _find_cascadia_font() -> Path:
+    candidates = [
+        Path(r"C:\Windows\Fonts\CascadiaCode.ttf"),
+        Path(r"C:\Windows\Fonts\CascadiaMono.ttf"),
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Microsoft" / "Windows" / "Fonts" / "CascadiaCode.ttf")
+        candidates.append(Path(local_app_data) / "Microsoft" / "Windows" / "Fonts" / "CascadiaMono.ttf")
+    for p in candidates:
+        if p.is_file():
+            return p
+    raise FileNotFoundError(
+        "CascadiaCode.ttf not found in Windows Fonts. Install Cascadia Code (SIL OFL) before running build-gloria-mono.py."
+    )
+
+
+SOURCE_TTF = _find_cascadia_font()
 HEAD_SVG_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "gloria-head.svg"
 OUT_TTF_PATH = REPO_ROOT / "src" / "assets" / "fonts" / "GloriaMono.ttf"
 PREVIEW_PATH = REPO_ROOT / "scripts" / ".cache" / "gloria-mono-preview.png"

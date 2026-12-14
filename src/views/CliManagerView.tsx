@@ -133,6 +133,8 @@ export function CliManagerView({
   };
 
   const docSeqRef = useRef(0);
+  const targetRef = useRef<EditorTarget | null>(target);
+  targetRef.current = target;
 
   const loadDoc = useCallback(
     async (t: EditorTarget) => {
@@ -172,17 +174,31 @@ export function CliManagerView({
   };
 
   const handleSave = async () => {
-    if (!target) return;
+    if (!target || saving) return;
+    const saveTarget = target;
+    const contentToSave = draft;
     setSaving(true);
     setSaveError(null);
     try {
-      const saved = await api.saveCliConfig(target.id, target.key, draft);
-      setDoc(saved);
-      setDraft(saved.content);
+      const saved = await api.saveCliConfig(saveTarget.id, saveTarget.key, contentToSave);
+      if (
+        targetRef.current?.id === saveTarget.id &&
+        targetRef.current?.key === saveTarget.key
+      ) {
+        setDoc(saved);
+        setDraft(saved.content);
+      }
       onToast("success", "Config saved", `${saved.path} (previous copy kept as .bak)`);
       onRefresh(false);
     } catch (err) {
-      setSaveError(String(err));
+      if (
+        targetRef.current?.id === saveTarget.id &&
+        targetRef.current?.key === saveTarget.key
+      ) {
+        setSaveError(String(err));
+      } else {
+        onToast("error", `Failed to save ${saveTarget.key}`, String(err));
+      }
     } finally {
       setSaving(false);
     }
@@ -285,7 +301,7 @@ export function CliManagerView({
             disabled={installing}
           >
             <Hammer size={14} className={installing ? "spin" : ""} />
-            <span>{installing ? "Deploying..." : "Compile & Deploy Skills"}</span>
+            <span>{installing ? "Deploying..." : "Compile & Deploy"}</span>
           </button>
         </div>
       </div>

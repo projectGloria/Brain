@@ -47,6 +47,15 @@ function splitRaw(raw: string): { fm: string; body: string } {
   return { fm: m[0], body: raw.slice(m[0].length) };
 }
 
+/** Joins frontmatter and body, guaranteeing a newline separator after closing `---`. */
+function joinRule(fm: string, body: string): string {
+  if (!fm) return body;
+  if (!body) return fm;
+  if (/\r?\n$/.test(fm)) return fm + body;
+  const eol = fm.includes("\r\n") ? "\r\n" : "\n";
+  return fm + eol + body;
+}
+
 /**
  * Sets (or removes, when value is null) one `key: value` line inside a raw
  * frontmatter block, leaving every other line, comment and key untouched.
@@ -98,6 +107,9 @@ export function RuleEditorView({
     }
     return rules[0]?.name ?? null;
   }, [rules, selectedRuleName]);
+
+  const activeNameRef = useRef<string | null>(activeName);
+  activeNameRef.current = activeName;
 
   useEffect(() => {
     if (!activeName) {
@@ -154,6 +166,7 @@ export function RuleEditorView({
   useUnsavedGuard("rule-editor", isDirty, doc ? `brain/${doc.name}` : "rule");
 
   const onSelectRule = (name: string) => {
+    if (saving) return;
     if (name !== doc?.name && !confirmDiscard("rule-editor")) return;
     selectRuleRaw(name);
   };
@@ -189,12 +202,12 @@ export function RuleEditorView({
     setMode(nextMode);
     setTrigger(nextTrigger);
     setFmRaw(fm);
-    setDraftRaw(fm + body);
+    setDraftRaw(joinRule(fm, body));
   };
 
   const updateBody = (nextBody: string) => {
     setBody(nextBody);
-    setDraftRaw(fmRaw + nextBody);
+    setDraftRaw(joinRule(fmRaw, nextBody));
   };
 
   const toggleTrait = (trait: string) => {
@@ -206,7 +219,7 @@ export function RuleEditorView({
   };
 
   const handleSave = async (andInstall: boolean) => {
-    if (!doc) return;
+    if (!doc || saving) return;
     if (doc.is_init && !hasInitMarker) {
       onToast(
         "error",
@@ -215,17 +228,21 @@ export function RuleEditorView({
       );
       return;
     }
+    const targetName = doc.name;
+    const contentToSave = draftRaw;
     setSaving(true);
     try {
-      const saved = await api.saveRule(doc.name, draftRaw);
-      setDoc(saved);
-      setApplyWhen(saved.apply_when);
-      setMode(saved.mode || "inline");
-      setTrigger(saved.trigger ?? "");
-      const parts = splitRaw(saved.raw_content);
-      setFmRaw(parts.fm);
-      setBody(parts.body);
-      setDraftRaw(saved.raw_content);
+      const saved = await api.saveRule(targetName, contentToSave);
+      if (activeNameRef.current === targetName) {
+        setDoc(saved);
+        setApplyWhen(saved.apply_when);
+        setMode(saved.mode || "inline");
+        setTrigger(saved.trigger ?? "");
+        const parts = splitRaw(saved.raw_content);
+        setFmRaw(parts.fm);
+        setBody(parts.body);
+        setDraftRaw(saved.raw_content);
+      }
       await onRulesChanged();
       if (andInstall) {
         await onInstallAll();
@@ -233,7 +250,7 @@ export function RuleEditorView({
         onToast("success", `Saved ${saved.name}`);
       }
     } catch (err) {
-      onToast("error", `Failed to save ${doc.name}`, String(err));
+      onToast("error", `Failed to save ${targetName}`, String(err));
     } finally {
       setSaving(false);
     }
@@ -265,7 +282,7 @@ export function RuleEditorView({
       await api.deleteRule(deletedName);
       setConfirmDelete(false);
       await onRulesChanged();
-      onToast("info", `Deleted ${deletedName}`, "Run Compile & Install to prune ~/.brain.");
+      onToast("info", `Deleted ${deletedName}`, "Run Compile & Deploy to prune ~/.brain.");
     } catch (err) {
       onToast("error", "Delete failed", String(err));
     }
@@ -313,6 +330,7 @@ export function RuleEditorView({
               className="input"
               style={{ flex: 1, minWidth: 0, height: 26, fontSize: 12 }}
               placeholder="rule-name.md"
+              aria-label="New rule filename"
               value={newRuleName}
               onChange={(e) => setNewRuleName(e.target.value)}
               onKeyDown={(e) => {
@@ -437,7 +455,7 @@ export function RuleEditorView({
                 disabled={saving || (doc.is_init && !hasInitMarker)}
               >
                 <Hammer size={13} />
-                <span>Save &amp; Install Master</span>
+                <span>Save &amp; Deploy</span>
               </button>
             </div>
           </div>
@@ -466,13 +484,12 @@ export function RuleEditorView({
 
               <div className="fm-row">
                 <span className="fm-label">mode</span>
-                <div className="pill-group" role="tablist" aria-label="Rule mode">
+                <div className="pill-group" role="group" aria-label="Rule mode">
                   {(["inline", "reference"] as const).map((m) => (
                     <button
                       key={m}
                       type="button"
-                      role="tab"
-                      aria-selected={mode === m}
+                      aria-pressed={mode === m}
                       className={`filter-pill ${mode === m ? "active" : ""}`}
                       onClick={() => updateFrontmatter(applyWhen, m, trigger)}
                     >
@@ -494,6 +511,7 @@ export function RuleEditorView({
                       className="input selectable"
                       style={{ flex: 1, minWidth: 220, height: 28 }}
                       value={trigger}
+                      aria-label="Reference playbook trigger"
                       placeholder="When should the agent read this playbook?"
                       onChange={(e) => updateFrontmatter(applyWhen, mode, e.target.value)}
                     />
@@ -508,7 +526,7 @@ export function RuleEditorView({
               <div className="alert-strip error">
                 <ShieldAlert size={15} style={{ flexShrink: 0 }} />
                 <span>
-                  <code>skills::render_init_skill</code> slices <code>brain/init.md</code>{" "}
+                  The init-skill renderer slices <code>brain/init.md</code>{" "}
                   at the exact heading <code>## Non-Negotiable Rules</code>. Restore that
                   heading before saving.
                 </span>
@@ -532,6 +550,7 @@ export function RuleEditorView({
           <div className="code-editor-wrap">
             <textarea
               className="code-textarea"
+              aria-label={`Contents of brain/${doc.name}`}
               value={doc.is_init ? draftRaw : body}
               onChange={(e) => {
                 if (doc.is_init) {

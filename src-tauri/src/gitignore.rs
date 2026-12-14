@@ -1,6 +1,5 @@
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::brain_core::{normalize_text, read_utf8, write_utf8_no_bom};
@@ -171,19 +170,51 @@ pub fn quick_status(repo_path: &Path, template: Option<&str>) -> String {
 
 const KEPT_HEADER: &str = "# --- Repo-specific (kept by Brain) ---";
 
-/// The template followed by the repo's own rules that the template does not have.
+/// The template followed by the repo's own rules and comments that the template
+/// does not have, preserving negation (`!pattern`) ordering semantics.
 pub fn merge(template: &str, existing: &str) -> String {
     let tpl = ensure_trailing_newline(template);
     let tpl_set: BTreeSet<String> = content_lines(&tpl).into_iter().collect();
-    let mut seen = BTreeSet::new();
-    let extras: Vec<String> = content_lines(&normalize_text(existing))
-        .into_iter()
-        .filter(|l| !tpl_set.contains(l) && seen.insert(l.clone()))
+    let tpl_comments: BTreeSet<String> = tpl
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| l.starts_with('#'))
         .collect();
-    if extras.is_empty() {
+
+    let norm_existing = normalize_text(existing);
+    let mut kept: Vec<String> = Vec::new();
+    let mut seen_rules: BTreeSet<String> = BTreeSet::new();
+    let mut seen_negation = false;
+
+    for raw_line in norm_existing.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed == KEPT_HEADER || tpl_comments.contains(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            kept.push(raw_line.trim_end().to_string());
+            continue;
+        }
+        if trimmed.starts_with('!') {
+            if !tpl_set.contains(trimmed) && seen_rules.insert(trimmed.to_string()) {
+                seen_negation = true;
+                kept.push(trimmed.to_string());
+            }
+            continue;
+        }
+        if !tpl_set.contains(trimmed) {
+            if seen_negation || seen_rules.insert(trimmed.to_string()) {
+                kept.push(trimmed.to_string());
+            }
+        } else if seen_negation {
+            kept.push(trimmed.to_string());
+        }
+    }
+
+    if kept.is_empty() {
         tpl
     } else {
-        format!("{tpl}\n{KEPT_HEADER}\n{}\n", extras.join("\n"))
+        format!("{tpl}\n{KEPT_HEADER}\n{}\n", kept.join("\n"))
     }
 }
 
@@ -203,14 +234,16 @@ pub fn repo_status(repo_path: &Path, brain_repo: Option<&Path>) -> Result<Gitign
     let repo_set: BTreeSet<&String> = repo_lines.iter().collect();
     let tpl_set: BTreeSet<&String> = tpl_lines.iter().collect();
 
+    let mut seen_missing = BTreeSet::new();
     let missing_lines = tpl_lines
         .iter()
-        .filter(|l| !repo_set.contains(l))
+        .filter(|l| !repo_set.contains(l) && seen_missing.insert((*l).as_str()))
         .cloned()
         .collect();
+    let mut seen_extra = BTreeSet::new();
     let extra_lines = repo_lines
         .iter()
-        .filter(|l| !tpl_set.contains(l))
+        .filter(|l| !tpl_set.contains(l) && seen_extra.insert((*l).as_str()))
         .cloned()
         .collect();
 
@@ -224,31 +257,63 @@ pub fn repo_status(repo_path: &Path, brain_repo: Option<&Path>) -> Result<Gitign
     })
 }
 
-pub fn apply(repo_path: &Path, brain_repo: Option<&Path>) -> Result<bool, String> {
-    if !repo_path.is_dir() {
-        return Err(format!("'{}' is not an existing folder.", repo_path.display()));
-    }
+fn read_saved_template(brain_repo: Option<&Path>) -> Result<String, String> {
     let tpl_path = template_path(brain_repo)?;
     if !tpl_path.is_file() {
         return Err("Save the .gitignore draft in the .gitignore tab before applying it.".to_string());
     }
-    let template = read_utf8(&tpl_path)?;
+    read_utf8(&tpl_path)
+}
+
+fn apply_with_template(repo_path: &Path, template: &str) -> Result<bool, String> {
+    if !repo_path.is_dir() {
+        return Err(format!("'{}' is not an existing folder.", repo_path.display()));
+    }
     let target = repo_path.join(".gitignore");
     let previous_existed = target.is_file();
-    let existing = if previous_existed { read_utf8(&target)? } else { String::new() };
-    let content = merge(&template, &existing);
-    if previous_existed && normalize_text(&existing) == normalize_text(&content) {
+    let existing = if previous_existed {
+        read_utf8(&target)?
+    } else {
+        String::new()
+    };
+    let use_crlf = previous_existed && existing.contains("\r\n");
+    let merged = merge(template, &existing);
+    if previous_existed && normalize_text(&existing) == normalize_text(&merged) {
         return Ok(true);
     }
-    fs::write(&target, content.as_bytes())
-        .map_err(|e| format!("Failed to write '{}': {e}", target.display()))?;
+    let final_content = if use_crlf {
+        merged.replace('\n', "\r\n")
+    } else {
+        merged
+    };
+    write_utf8_no_bom(&target, &final_content)?;
     Ok(previous_existed)
 }
 
+#[cfg(test)]
+fn apply(repo_path: &Path, brain_repo: Option<&Path>) -> Result<bool, String> {
+    let template = read_saved_template(brain_repo)?;
+    apply_with_template(repo_path, &template)
+}
+
 pub fn apply_many(repo_paths: &[String], brain_repo: Option<&Path>) -> Vec<GitignoreApplyResult> {
+    let template = match read_saved_template(brain_repo) {
+        Ok(t) => t,
+        Err(e) => {
+            return repo_paths
+                .iter()
+                .map(|rp| GitignoreApplyResult {
+                    repo_path: rp.clone(),
+                    ok: false,
+                    error: Some(e.clone()),
+                    previous_existed: false,
+                })
+                .collect();
+        }
+    };
     repo_paths
         .iter()
-        .map(|rp| match apply(Path::new(rp), brain_repo) {
+        .map(|rp| match apply_with_template(Path::new(rp), &template) {
             Ok(previous_existed) => GitignoreApplyResult {
                 repo_path: rp.clone(),
                 ok: true,
@@ -268,6 +333,7 @@ pub fn apply_many(repo_paths: &[String], brain_repo: Option<&Path>) -> Vec<Gitig
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -312,6 +378,18 @@ mod tests {
         assert!(merged.contains("secret.db"));
         assert!(!repo.join(".gitignore.bak").exists());
         assert_eq!(quick_status(&repo, tpl.as_deref()), "MATCHES");
+
+        // Preserves repo comments, negation order, and CRLF line endings.
+        fs::write(
+            repo.join(".gitignore"),
+            "# Local note\r\nnode_modules/\r\n!keep.log\r\nnode_modules/\r\n",
+        )
+        .unwrap();
+        apply(&repo, Some(&brain)).unwrap();
+        let crlf_merged = read_utf8(&repo.join(".gitignore")).unwrap();
+        assert!(crlf_merged.contains("\r\n"));
+        assert!(crlf_merged.contains("# Local note"));
+        assert!(crlf_merged.contains("!keep.log"));
         let _ = fs::remove_dir_all(&root);
     }
 }

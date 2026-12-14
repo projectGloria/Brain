@@ -12,25 +12,11 @@ use std::time::{Duration, Instant};
 
 use crate::brain_core::{
     check_repo_with, compute_brain_fingerprint, compute_repo_hash, error_status, install_brain,
-    remove_legacy_skill, sync_project_with, RepoStatus, SyncOptions,
+    normalize_path, remove_legacy_skill, sync_project_with, RepoStatus, SyncOptions,
 };
 use crate::config::detect_brain_repo;
 use crate::release::{self, ReleaseOutcome, ReleaseRequest, ReleaseSink};
 use crate::{candidate_repos, dna, paths};
-
-const COMMANDS: &[&str] = &[
-    "check",
-    "sync",
-    "release",
-    "tools",
-    "install",
-    "hash",
-    "remove-legacy",
-    "help",
-    "--help",
-    "-h",
-    "--version",
-];
 
 const HELP: &str = "\
 Brain CLI (no window, no AI). Exit codes: 0 ok, 1 error, 2 needs attention.
@@ -53,11 +39,10 @@ Brain CLI (no window, no AI). Exit codes: 0 ok, 1 error, 2 needs attention.
   --json prints machine-readable output instead of text.
 ";
 
-/// Runs the CLI when argv names a command. `None` means: start the window.
+/// Runs the CLI whenever any argument is passed. `None` (zero args) starts the GUI window.
 pub fn run_from_args() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let first = args.first()?;
-    if !COMMANDS.contains(&first.as_str()) {
+    if args.is_empty() {
         return None;
     }
     attach_parent_console();
@@ -69,12 +54,13 @@ pub fn run_from_args() -> Option<i32> {
         }
     };
     let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     Some(code)
 }
 
 /// Release builds use the Windows GUI subsystem, so they start without a console.
-/// Attach to the caller's console only when stdout is not already redirected
-/// (pipes and files keep working as they are).
+/// Attach to the caller's console whenever stdout or stderr is not already attached
+/// (pipes and files keep working without dropping stderr).
 #[cfg(windows)]
 fn attach_parent_console() {
     use std::ffi::c_void;
@@ -84,11 +70,15 @@ fn attach_parent_console() {
     }
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
     // SAFETY: plain kernel32 calls with constant arguments.
     unsafe {
-        let h = GetStdHandle(STD_OUTPUT_HANDLE);
-        if h.is_null() || h == INVALID_HANDLE_VALUE {
+        let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let h_err = GetStdHandle(STD_ERROR_HANDLE);
+        let out_missing = h_out.is_null() || h_out == INVALID_HANDLE_VALUE;
+        let err_missing = h_err.is_null() || h_err == INVALID_HANDLE_VALUE;
+        if out_missing || err_missing {
             AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
@@ -103,27 +93,85 @@ struct Args {
     values: Vec<(String, String)>,
 }
 
+const VALUE_FLAGS: &[&str] = &["--note", "--only", "--root"];
+const BOOL_FLAGS: &[&str] = &[
+    "--all",
+    "--json",
+    "--verbose",
+    "--accept-repo",
+    "--watch",
+    "--retry",
+    "--patch",
+    "--plan",
+    "--help",
+    "--version",
+];
+const SHORT_FLAGS: &[&str] = &["-h", "-v", "-V"];
+
 impl Args {
-    fn parse(raw: &[String]) -> Args {
-        const WITH_VALUE: &[&str] = &["--note", "--only", "--root"];
+    fn parse(raw: &[String]) -> Result<Args, String> {
         let mut out = Args {
             positional: Vec::new(),
             flags: Vec::new(),
             values: Vec::new(),
         };
         let mut it = raw.iter();
+        let mut rest_positional = false;
         while let Some(a) = it.next() {
+            if rest_positional {
+                out.positional.push(a.clone());
+                continue;
+            }
+            if a == "--" {
+                rest_positional = true;
+                continue;
+            }
             if let Some((k, v)) = a.split_once('=').filter(|(k, _)| k.starts_with("--")) {
-                out.values.push((k.to_string(), v.to_string()));
-            } else if WITH_VALUE.contains(&a.as_str()) {
-                out.values.push((a.clone(), it.next().cloned().unwrap_or_default()));
+                if VALUE_FLAGS.contains(&k) {
+                    out.values.push((k.to_string(), v.to_string()));
+                } else if BOOL_FLAGS.contains(&k) {
+                    if v.eq_ignore_ascii_case("true") || v == "1" {
+                        out.flags.push(k.to_string());
+                    } else if v.eq_ignore_ascii_case("false") || v == "0" {
+                        out.flags.retain(|f| f != k);
+                    } else {
+                        return Err(format!(
+                            "Invalid boolean value '{v}' for option '{k}' (expected true or false)."
+                        ));
+                    }
+                } else {
+                    return Err(format!("Unknown option '{k}'. Run `brain --help` for usage."));
+                }
+            } else if VALUE_FLAGS.contains(&a.as_str()) {
+                match it.next() {
+                    None => return Err(format!("Option '{a}' requires a value.")),
+                    Some(v)
+                        if v.starts_with("--")
+                            || SHORT_FLAGS.contains(&v.as_str()) =>
+                    {
+                        return Err(format!(
+                            "Option '{a}' requires a value (got flag '{v}'). Use {a}=<value> if the value starts with '-'."
+                        ));
+                    }
+                    Some(v) => out.values.push((a.clone(), v.clone())),
+                }
             } else if a.starts_with("--") {
-                out.flags.push(a.clone());
+                if BOOL_FLAGS.contains(&a.as_str()) {
+                    out.flags.push(a.clone());
+                } else {
+                    return Err(format!("Unknown option '{a}'. Run `brain --help` for usage."));
+                }
+            } else if a.starts_with('-') && a.len() > 1 {
+                if SHORT_FLAGS.contains(&a.as_str()) {
+                    out.flags.push(a.clone());
+                } else {
+                    return Err(format!("Unknown option '{a}'. Run `brain --help` for usage."));
+                }
             } else {
                 out.positional.push(a.clone());
             }
         }
-        out
+        Ok(out)
     }
     fn has(&self, flag: &str) -> bool {
         self.flags.iter().any(|f| f == flag)
@@ -134,17 +182,35 @@ impl Args {
 }
 
 fn run(raw: &[String]) -> Result<i32, String> {
-    let cmd = raw[0].as_str();
-    let args = Args::parse(&raw[1..]);
+    let Some(cmd) = raw.first().map(String::as_str) else {
+        print!("{HELP}");
+        return Ok(0);
+    };
     match cmd {
         "help" | "--help" | "-h" => {
             print!("{HELP}");
-            Ok(0)
+            return Ok(0);
         }
-        "--version" => {
+        "--version" | "-v" | "-V" => {
             println!("brain {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
+            return Ok(0);
         }
+        _ => {}
+    }
+    if !matches!(
+        cmd,
+        "check" | "sync" | "release" | "tools" | "install" | "hash" | "remove-legacy"
+    ) {
+        return Err(format!(
+            "unknown command '{cmd}'. Run `brain --help` for usage."
+        ));
+    }
+    let args = Args::parse(&raw[1..])?;
+    if args.has("--help") || args.has("-h") {
+        print!("{HELP}");
+        return Ok(0);
+    }
+    match cmd {
         "check" => cmd_check(&args),
         "sync" => cmd_sync(&args),
         "release" => cmd_release(&args),
@@ -171,9 +237,7 @@ fn repo_arg(args: &Args, index: usize) -> Result<PathBuf, String> {
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().map_err(|e| e.to_string())?,
     };
-    let p = std::fs::canonicalize(&p).unwrap_or(p);
-    let s = p.to_string_lossy();
-    Ok(PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()))
+    Ok(PathBuf::from(normalize_path(&p)))
 }
 
 /// Repos for `--all`: the configured scan roots (as the app shows them), or the
@@ -268,15 +332,18 @@ fn cmd_sync(args: &Args) -> Result<i32, String> {
         vec![repo_arg(args, 0)?]
     };
 
-    let ctx_after = |p: &crate::Paths| p.scan_context();
+    let ctx = p.scan_context();
     let mut results = Vec::new();
-    let mut worst = 0;
+    let mut had_error = false;
+    let mut had_attention = false;
     for repo in &repos {
         match sync_project_with(repo, &p.master_dir, p.fallback_brain.as_deref(), opts) {
             Ok(r) => {
-                let status = check_repo_with(repo, &ctx_after(&p)).unwrap_or_else(|e| error_status(repo, e));
-                if status.status != "UP TO DATE" {
-                    worst = worst.max(2);
+                let status = check_repo_with(repo, &ctx).unwrap_or_else(|e| error_status(repo, e));
+                if status.status == "ERROR" {
+                    had_error = true;
+                } else if status.status != "UP TO DATE" {
+                    had_attention = true;
                 }
                 if !json {
                     let name = status.repo.clone();
@@ -302,7 +369,7 @@ fn cmd_sync(args: &Args) -> Result<i32, String> {
                 results.push(serde_json::json!({ "sync": r, "status": status }));
             }
             Err(e) => {
-                worst = 1;
+                had_error = true;
                 if !json {
                     eprintln!("{}: error: {e}", repo.display());
                 }
@@ -319,7 +386,13 @@ fn cmd_sync(args: &Args) -> Result<i32, String> {
     } else if args.has("--all") {
         println!("Synced {} repo(s).", repos.len());
     }
-    Ok(worst)
+    Ok(if had_error {
+        1
+    } else if had_attention {
+        2
+    } else {
+        0
+    })
 }
 
 fn cmd_hash(args: &Args) -> Result<i32, String> {
@@ -380,7 +453,12 @@ fn cmd_tools(args: &Args) -> Result<i32, String> {
             .collect()
     });
     if args.has("--plan") {
-        let inspect = dna::inspect_repo(&repo);
+        let mut inspect = dna::inspect_repo(&repo);
+        if let Some(ref filter) = only {
+            inspect.tools.retain(|t| {
+                filter.iter().any(|f| f.eq_ignore_ascii_case(&t.file_name))
+            });
+        }
         if args.has("--json") {
             print_json(&inspect)?;
         } else {
@@ -444,6 +522,7 @@ impl ReleaseSink for CliSink {
 const AUTO_FIXES: &[&str] = &["cargo_fmt", "refresh_lockfiles", "resync_versions"];
 
 fn bump(current: &str, part: &str) -> Result<String, String> {
+    release::validate_version(current)?;
     let base = release::numeric_version_prefix(current);
     let nums: Vec<u64> = base.split('.').map(|n| n.parse::<u64>()).collect::<Result<_, _>>().map_err(|_| {
         format!("Current version '{current}' is not x.y.z.")
@@ -451,11 +530,12 @@ fn bump(current: &str, part: &str) -> Result<String, String> {
     let [ma, mi, pa] = nums[..] else {
         return Err(format!("Current version '{current}' is not x.y.z."));
     };
+    let next = |n: u64| n.checked_add(1).ok_or_else(|| "Version component overflow.".to_string());
     Ok(match part {
-        "major" => format!("{}.0.0", ma + 1),
-        "minor" => format!("{ma}.{}.0", mi + 1),
+        "major" => format!("{}.0.0", next(ma)?),
+        "minor" => format!("{ma}.{}.0", next(mi)?),
         _ if current.contains('-') => release::suggest_next_version(Some(current)),
-        _ => format!("{ma}.{mi}.{}", pa + 1),
+        _ => format!("{ma}.{mi}.{}", next(pa)?),
     })
 }
 
@@ -517,7 +597,7 @@ fn print_outcome(o: &ReleaseOutcome, recent: &[String]) {
         match (&o.release_url, &o.run_url) {
             (Some(url), _) => println!("Released v{}: {url}", o.new_version),
             (None, Some(run)) => println!("Dispatched v{}: {run}", o.new_version),
-            _ => println!("Released v{}.", o.new_version),
+            _ => println!("Dispatched v{}.", o.new_version),
         }
         if !o.assets.is_empty() {
             println!("Assets: {}", o.assets.join(", "));
@@ -547,22 +627,26 @@ fn cmd_release(args: &Args) -> Result<i32, String> {
         return cmd_release_all(args);
     }
     let json = args.has("--json");
-    // Positional: [path] <version>; a lone positional that looks like a version is the version.
+    // Positional: [path] <version>; check existing directory before classifying as a version.
     let is_version = |s: &str| {
         matches!(s, "patch" | "minor" | "major") || s.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit())
     };
     let (path_arg, version_arg) = match args.positional.as_slice() {
         [] => (None, None),
+        [one] if Path::new(one).is_dir() => (Some(one.clone()), None),
         [one] if is_version(one) => (None, Some(one.clone())),
         [one] => (Some(one.clone()), None),
         [p, v, ..] => (Some(p.clone()), Some(v.clone())),
     };
+    let retry = args.has("--retry");
+    if retry && version_arg.is_some() {
+        return Err("Cannot specify both a <version> and --retry.".to_string());
+    }
     let repo = match path_arg {
         Some(p) => repo_arg(&Args { positional: vec![p], flags: vec![], values: vec![] }, 0)?,
         None => repo_arg(args, usize::MAX)?,
     };
     let pre = release::preflight(&repo)?;
-    let retry = args.has("--retry");
     if version_arg.is_none() && !retry {
         // Preview: what the skill shows before asking for the version.
         if json {
@@ -609,6 +693,7 @@ fn cmd_release(args: &Args) -> Result<i32, String> {
             Some(v) => release::normalize_version(v),
         }
     };
+    release::validate_version(&version)?;
     if !json {
         println!(
             "{}: {} -> {version}{}",
@@ -747,7 +832,13 @@ fn cmd_release_all(args: &Args) -> Result<i32, String> {
             rows.push(row);
             continue;
         }
-        let head = git_out(&repo, &["rev-parse", "HEAD"]).unwrap_or_default();
+        let Some(head) = git_out(&repo, &["rev-parse", "HEAD"]).filter(|h| !h.is_empty()) else {
+            row.action = "skip".into();
+            row.result = "git HEAD failed".into();
+            row.error = Some("Could not determine git HEAD commit.".into());
+            rows.push(row);
+            continue;
+        };
         let (version, retry) = match remote_tag_commit(&repo, &current) {
             Ok(Some(sha)) if sha == head => {
                 row.action = "skip".into();
@@ -795,43 +886,95 @@ fn cmd_release_all(args: &Args) -> Result<i32, String> {
 
     // Wait for every dispatched run; GitHub builds them in parallel.
     let deadline = Instant::now() + Duration::from_secs(90 * 60);
-    let mut pending = dispatched;
+    let mut pending: Vec<(usize, PathBuf, u64, u32)> = dispatched
+        .into_iter()
+        .map(|(idx, repo, id)| (idx, repo, id, 0))
+        .collect();
     if !pending.is_empty() && !json {
         println!("Waiting for {} workflow run(s)...", pending.len());
     }
     while !pending.is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(20));
-        pending.retain(|(idx, repo, id)| {
+        pending.retain_mut(|(idx, repo, id, failures)| {
             let id_s = id.to_string();
-            let Ok((code, stdout, _, timed_out)) = crate::clis::run_capture_in_dir_pub(
+            let res = crate::clis::run_capture_in_dir_pub(
                 Path::new("gh"),
                 &["run", "view", &id_s, "--json", "status,conclusion"],
-                Some(repo),
+                Some(repo.as_path()),
                 Duration::from_secs(20),
-            ) else {
-                return true;
+            );
+            let (code, stdout, stderr, timed_out) = match res {
+                Ok(out) => out,
+                Err(e) => {
+                    *failures += 1;
+                    if *failures >= 5 {
+                        let row = &mut rows[*idx];
+                        row.result = "CI check failed".into();
+                        row.error = Some(format!("gh failed {} times: {e}", *failures));
+                        if !json {
+                            println!("{}: {} ({})", row.repo, row.result, e);
+                        }
+                        return false;
+                    }
+                    return true;
+                }
             };
             if timed_out || code != Some(0) {
+                *failures += 1;
+                let lower_err = stderr.to_ascii_lowercase();
+                let permanent = lower_err.contains("not logged into")
+                    || lower_err.contains("http 401")
+                    || lower_err.contains("http 403")
+                    || lower_err.contains("http 404")
+                    || lower_err.contains("could not find");
+                if permanent || *failures >= 5 {
+                    let detail = if timed_out {
+                        "gh run view timed out repeatedly".to_string()
+                    } else if !stderr.trim().is_empty() {
+                        stderr.trim().to_string()
+                    } else {
+                        format!("gh exited with {:?}", code)
+                    };
+                    let row = &mut rows[*idx];
+                    row.result = "CI check failed".into();
+                    row.error = Some(detail.clone());
+                    if !json {
+                        println!("{}: {} ({detail})", row.repo, row.result);
+                    }
+                    return false;
+                }
                 return true;
             }
+            *failures = 0;
             let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
             if v.get("status").and_then(|s| s.as_str()) != Some("completed") {
                 return true;
             }
             let concl = v.get("conclusion").and_then(|s| s.as_str()).unwrap_or("unknown").to_string();
             let row = &mut rows[*idx];
-            row.result = if concl == "success" { "released".into() } else { format!("CI {concl}") };
+            if concl == "success" {
+                let tag = format!("v{}", row.version.as_deref().unwrap_or_default());
+                match release::fetch_release_details(repo, &tag, None) {
+                    Ok(_) => row.result = "released".into(),
+                    Err(err) => {
+                        row.result = "failed".into();
+                        row.error = Some(err);
+                    }
+                }
+            } else {
+                row.result = format!("CI {concl}");
+            }
             if !json {
                 println!("{}: {}", row.repo, row.result);
             }
             false
         });
     }
-    for (idx, _, _) in &pending {
+    for (idx, _, _, _) in &pending {
         rows[*idx].result = "still running".into();
     }
 
-    let failed = rows.iter().filter(|r| r.result == "failed" || r.result.starts_with("CI ") || r.result == "still running").count();
+    let failed = rows.iter().filter(|r| r.error.is_some() || r.result == "failed" || r.result.starts_with("CI ") || r.result == "still running").count();
     if json {
         print_json(&rows)?;
     } else {
@@ -856,7 +999,8 @@ mod tests {
             "hotfix".to_string(),
             "0.5.4".to_string(),
             "--watch".to_string(),
-        ]);
+        ])
+        .unwrap();
         assert!(parsed.has("--json"));
         assert!(parsed.has("--watch"));
         assert_eq!(parsed.value("--note"), Some("hotfix"));
@@ -864,11 +1008,17 @@ mod tests {
     }
 
     #[test]
-    fn args_parse_handles_flag_without_value_as_boolean() {
-        let parsed = Args::parse(&["--watch".to_string(), "--unknown".to_string()]);
-        assert!(parsed.has("--watch"));
-        assert!(parsed.has("--unknown"));
-        assert!(parsed.positional.is_empty());
+    fn args_parse_rejects_unknown_flags_and_missing_values() {
+        assert!(Args::parse(&["--unknown".to_string()]).is_err());
+        assert!(Args::parse(&["-x".to_string()]).is_err());
+        assert!(Args::parse(&["--note".to_string(), "--watch".to_string()]).is_err());
+        assert!(Args::parse(&["--note".to_string()]).is_err());
+
+        let parsed = Args::parse(&["--json=true".to_string(), "--watch=false".to_string()]).unwrap();
+        assert!(parsed.has("--json"));
+        assert!(!parsed.has("--watch"));
+
+        assert!(run(&["unknown-subcmd".to_string()]).is_err());
     }
 
     #[test]

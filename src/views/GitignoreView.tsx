@@ -180,6 +180,7 @@ export function GitignoreView({
                 onClick={() => template && setDraft(template.content)}
                 disabled={!dirty}
                 title="Discard unsaved edits"
+                aria-label="Discard unsaved edits"
               >
                 <RotateCcw size={12} />
               </button>
@@ -237,7 +238,7 @@ export function GitignoreView({
               </div>
             </div>
           </div>
-          <div className="pill-group" role="tablist" aria-label=".gitignore status filter" style={{ marginBottom: 10 }}>
+          <div className="pill-group" role="group" aria-label=".gitignore status filter" style={{ marginBottom: 10 }}>
             {(
               [
                 ["all", `All (${gitRepos.length})`],
@@ -249,8 +250,7 @@ export function GitignoreView({
               <button
                 key={id}
                 type="button"
-                role="tab"
-                aria-selected={filter === id}
+                aria-pressed={filter === id}
                 className={`filter-pill ${filter === id ? "active" : ""}`}
                 onClick={() => setFilter(id)}
               >

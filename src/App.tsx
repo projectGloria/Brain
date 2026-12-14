@@ -18,6 +18,7 @@ import type {
   CliInfo,
   CliLatest,
   DnaApplyResult,
+  DnaProjectInspect,
   DnaProjectSummary,
   GitignoreApplyResult,
   GitignoreTemplate,
@@ -27,6 +28,7 @@ import type {
   SkillEntry,
   ToastItem,
 } from "./types";
+import { repoName } from "./utils";
 import { AgentRunsView } from "./views/AgentRunsView";
 import { CliManagerView, cliState, type CliJobKind } from "./views/CliManagerView";
 import { DashboardView } from "./views/DashboardView";
@@ -99,7 +101,21 @@ export function App() {
   const [runPreset, setRunPreset] = useState<AgentRunPreset | null>(null);
   const [queriesModalOpen, setQueriesModalOpen] = useState(false);
   const [inspectedReleaseRepo, setInspectedReleaseRepo] = useState<string | null>(null);
-  const queryStartsRef = useRef<Record<string, number>>({});
+  const [queryStarts, setQueryStarts] = useState<Record<string, number>>({});
+
+  // Per-domain request sequence counters prevent stale async responses from overwriting newer state.
+  const stateSeqRef = useRef(0);
+  const reposSeqRef = useRef(0);
+  const dnaSeqRef = useRef(0);
+  const rulesSeqRef = useRef(0);
+  const skillsSeqRef = useRef(0);
+  const gitignoreSeqRef = useRef(0);
+  const latestSeqRef = useRef(0);
+  const clisSeqRef = useRef(0);
+  const didInitRef = useRef(false);
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
 
   const dismissToast = useCallback((id: number) => {
     const timerId = toastTimersRef.current.get(id);
@@ -111,88 +127,126 @@ export function App() {
   }, []);
 
   const refreshState = useCallback(async () => {
+    const seq = ++stateSeqRef.current;
     try {
       const snap = await api.getAppState();
+      if (seq !== stateSeqRef.current) return null;
       setAppState(snap);
       setStateError(null);
       return snap;
     } catch (err) {
+      if (seq !== stateSeqRef.current) return null;
       setStateError(String(err));
       return null;
     }
   }, []);
 
   const refreshRepos = useCallback(async () => {
+    const seq = ++reposSeqRef.current;
     setScanningRepos(true);
     try {
       const list = await api.scanRepos();
+      if (seq !== reposSeqRef.current) return;
       setRepos(list);
       const validPaths = list.filter((r) => r.status !== "ERROR").map((r) => r.repo_path);
+      const dnaSeq = ++dnaSeqRef.current;
       setLoadingDna(true);
       try {
-        setDnaProjects(await api.dnaScanRepos(validPaths));
+        const scanned = await api.dnaScanRepos(validPaths);
+        if (dnaSeq === dnaSeqRef.current) {
+          setDnaProjects(scanned);
+        }
       } catch {
         // Non-fatal: DNA tab can rescan on demand.
       } finally {
-        setLoadingDna(false);
+        if (dnaSeq === dnaSeqRef.current) {
+          setLoadingDna(false);
+        }
       }
     } catch (err) {
-      pushToast("error", "Repository scan failed", String(err));
+      if (seq === reposSeqRef.current) {
+        pushToast("error", "Repository scan failed", String(err));
+      }
     } finally {
-      setScanningRepos(false);
+      if (seq === reposSeqRef.current) {
+        setScanningRepos(false);
+      }
     }
   }, [pushToast]);
 
   const refreshRules = useCallback(async () => {
+    const seq = ++rulesSeqRef.current;
     try {
-      setRules(await api.listRules());
+      const list = await api.listRules();
+      if (seq === rulesSeqRef.current) setRules(list);
     } catch {
-      setRules([]);
+      if (seq === rulesSeqRef.current) setRules([]);
     }
   }, []);
 
   const refreshSkills = useCallback(async () => {
+    const seq = ++skillsSeqRef.current;
     try {
-      setSkills(await api.listSkills());
+      const list = await api.listSkills();
+      if (seq === skillsSeqRef.current) setSkills(list);
     } catch {
-      setSkills([]);
+      if (seq === skillsSeqRef.current) setSkills([]);
     }
   }, []);
 
   const refreshGitignore = useCallback(async () => {
+    const seq = ++gitignoreSeqRef.current;
     try {
-      setGitignoreTemplate(await api.readGitignoreTemplate());
+      const tmpl = await api.readGitignoreTemplate();
+      if (seq !== gitignoreSeqRef.current) return;
+      setGitignoreTemplate(tmpl);
       setGitignoreError(null);
     } catch (err) {
+      if (seq !== gitignoreSeqRef.current) return;
       setGitignoreTemplate(null);
       setGitignoreError(String(err));
     }
   }, []);
 
   const refreshLatest = useCallback(async (force: boolean) => {
+    const seq = ++latestSeqRef.current;
     setCheckingLatest(true);
     try {
       const list = await api.cliLatestVersions(force);
-      setCliLatest(Object.fromEntries(list.map((l) => [l.id, l])));
+      if (seq === latestSeqRef.current) {
+        setCliLatest(Object.fromEntries(list.map((l) => [l.id, l])));
+      }
     } catch {
       // Latest versions are optional; the cards just show "unknown".
     } finally {
-      setCheckingLatest(false);
+      if (seq === latestSeqRef.current) {
+        setCheckingLatest(false);
+      }
     }
   }, []);
 
   const refreshClis = useCallback(
     async (forceLatest = false) => {
+      const seq = ++clisSeqRef.current;
       setLoadingClis(true);
       try {
-        setClis(await api.listClis());
+        const list = await api.listClis();
+        if (seq === clisSeqRef.current) {
+          setClis(list);
+        }
       } catch (err) {
-        pushToast("error", "Could not detect CLIs", String(err));
+        if (seq === clisSeqRef.current) {
+          pushToast("error", "Could not detect CLIs", String(err));
+        }
       } finally {
-        setLoadingClis(false);
+        if (seq === clisSeqRef.current) {
+          setLoadingClis(false);
+        }
       }
-      // winget is slow, so the latest versions fill in after the list shows.
-      void refreshLatest(forceLatest);
+      if (seq === clisSeqRef.current) {
+        // winget is slow, so the latest versions fill in after the list shows.
+        void refreshLatest(forceLatest);
+      }
     },
     [pushToast, refreshLatest]
   );
@@ -209,16 +263,51 @@ export function App() {
   }, [refreshState, refreshRepos, refreshRules, refreshSkills, refreshGitignore, refreshClis]);
 
   useEffect(() => {
+    if (didInitRef.current) return;
+    didInitRef.current = true;
     void refreshAll();
   }, [refreshAll]);
 
-  const selectTab = (tab: NavTab) => {
-    if (tab === activeTab) return;
+  useEffect(() => {
+    const activeIds = new Set<string>();
+    for (const [cliId, kind] of Object.entries(cliBusy)) {
+      if (kind) activeIds.add(`cli:${cliId}`);
+    }
+    if (installing) activeIds.add("brain:install");
+    if (syncingAll) activeIds.add("brain:sync-all");
+
+    setQueryStarts((prev) => {
+      let changed = false;
+      const next: Record<string, number> = {};
+      const now = Date.now();
+      for (const id of activeIds) {
+        if (prev[id] !== undefined) {
+          next[id] = prev[id];
+        } else {
+          next[id] = now;
+          changed = true;
+        }
+      }
+      if (!changed && Object.keys(prev).length === activeIds.size) {
+        return prev;
+      }
+      return next;
+    });
+  }, [cliBusy, installing, syncingAll]);
+
+  const handleSplashComplete = useCallback(() => setShowSplash(false), []);
+  const handleReplaySplash = useCallback(() => setShowSplash(true), []);
+  const handleOpenQueries = useCallback(() => setQueriesModalOpen(true), []);
+  const handleCloseQueries = useCallback(() => setQueriesModalOpen(false), []);
+  const handleCloseReleaseModal = useCallback(() => setInspectedReleaseRepo(null), []);
+
+  const selectTab = useCallback((tab: NavTab) => {
+    if (tab === activeTabRef.current) return;
     if (!confirmDiscard()) return;
     setActiveTab(tab);
-  };
+  }, []);
 
-  const handleInstallAll = async () => {
+  const handleInstallAll = useCallback(async () => {
     setInstalling(true);
     try {
       const res = await api.installBrain();
@@ -227,26 +316,27 @@ export function App() {
         res.stub_files.length > 0 ? ` (${res.stub_files.length} file(s) contain stubs)` : "";
       pushToast(
         res.stub_files.length > 0 ? "warning" : "success",
-        `Compiled & Installed (${res.fingerprint})`,
+        `Compiled & Deployed (${res.fingerprint})`,
         `Master: ${res.master_files_count} files, Skills installed: ${res.installed_skills_count}${stubNote}`
       );
     } catch (err) {
-      pushToast("error", "Compile & Install failed", String(err));
+      pushToast("error", "Compile & Deploy failed", String(err));
     } finally {
       setInstalling(false);
     }
-  };
+  }, [refreshState, refreshRepos, refreshSkills, pushToast]);
 
-  const handleCopyFingerprint = async () => {
-    if (!appState) return;
-    const marker = `<!-- brain-sync: ${appState.master_fingerprint} -->`;
+  const masterFingerprint = appState?.master_fingerprint ?? null;
+  const handleCopyFingerprint = useCallback(async () => {
+    if (!masterFingerprint) return;
+    const marker = `<!-- brain-sync: ${masterFingerprint} -->`;
     try {
       await navigator.clipboard.writeText(marker);
       pushToast("info", "Copied sync marker", marker);
     } catch {
       pushToast("warning", "Clipboard unavailable", marker);
     }
-  };
+  }, [masterFingerprint, pushToast]);
 
   const replaceRepo = (updated: RepoStatus) =>
     setRepos((prev) => prev.map((r) => (r.repo_path === updated.repo_path ? updated : r)));
@@ -316,7 +406,7 @@ export function App() {
     }
   };
 
-  const handleRemoveLegacy = async () => {
+  const handleRemoveLegacy = useCallback(async () => {
     try {
       const removed = await api.removeLegacySkill();
       await refreshState();
@@ -327,7 +417,7 @@ export function App() {
     } catch (err) {
       pushToast("error", "Could not remove legacy skill", String(err));
     }
-  };
+  }, [refreshState, pushToast]);
 
   const handleSaveSkill = async (tool: string, skillName: string, content: string) => {
     try {
@@ -356,11 +446,14 @@ export function App() {
     await Promise.all([refreshRepos(), refreshRules(), refreshSkills(), refreshGitignore()]);
   };
 
-  const handleOpenFolder = (path: string) => {
-    api.openInExplorer(path).catch((err) => {
-      pushToast("error", "Could not open folder", String(err));
-    });
-  };
+  const handleOpenFolder = useCallback(
+    (path: string) => {
+      api.openInExplorer(path).catch((err) => {
+        pushToast("error", "Could not open folder", String(err));
+      });
+    },
+    [pushToast]
+  );
 
   const handleSaveGitignore = async (content: string) => {
     try {
@@ -513,7 +606,7 @@ export function App() {
         canStop: true,
         onInspect: () => {
           setQueriesModalOpen(false);
-          setActiveTab("runs");
+          selectTab("runs");
         },
         onStop: () => {
           void agentRuns.stop(s.key);
@@ -521,12 +614,7 @@ export function App() {
       });
     }
 
-    const getStart = (id: string) => {
-      if (!queryStartsRef.current[id]) {
-        queryStartsRef.current[id] = Date.now();
-      }
-      return queryStartsRef.current[id];
-    };
+    const fallbackNow = Date.now();
 
     for (const [cliId, kind] of Object.entries(cliBusy)) {
       if (!kind) continue;
@@ -539,10 +627,10 @@ export function App() {
         title: `${kind === "install" ? "Installing" : "Updating"} ${name}`,
         subtitle: "Package manager running in background",
         lastLine: null,
-        startedAt: getStart(qid),
+        startedAt: queryStarts[qid] ?? fallbackNow,
         onInspect: () => {
           setQueriesModalOpen(false);
-          setActiveTab("runs");
+          selectTab("runs");
         },
       });
     }
@@ -555,7 +643,7 @@ export function App() {
         title: "Compile & Deploy Brain",
         subtitle: "Compiling init.md and syncing ~/.brain",
         lastLine: null,
-        startedAt: getStart("brain:install"),
+        startedAt: queryStarts["brain:install"] ?? fallbackNow,
       });
     }
 
@@ -567,24 +655,17 @@ export function App() {
         title: "Batch Sync .brain/",
         subtitle: "Mirroring ~/.brain/*.md into repositories",
         lastLine: null,
-        startedAt: getStart("brain:sync-all"),
+        startedAt: queryStarts["brain:sync-all"] ?? fallbackNow,
       });
     }
 
-    const activeIds = new Set(list.map((q) => q.id));
-    for (const key of Object.keys(queryStartsRef.current)) {
-      if (!activeIds.has(key)) {
-        delete queryStartsRef.current[key];
-      }
-    }
-
     return list;
-  }, [releaseRuns, agentRuns, cliBusy, clis, installing, syncingAll]);
+  }, [releaseRuns, agentRuns, cliBusy, clis, installing, syncingAll, queryStarts, selectTab]);
 
   const handleCreateDnaTools = async (
     repoPath: string,
     toolNames?: string[]
-  ): Promise<DnaApplyResult | null> => {
+  ): Promise<{ result: DnaApplyResult; inspect: DnaProjectInspect | null } | null> => {
     try {
       const res = await api.dnaCreateTools(repoPath, toolNames);
       if (res.ok) {
@@ -597,10 +678,11 @@ export function App() {
           `Created tools in ${inspect.summary.repo}`,
           `Wrote ${res.written.length} script(s) to gloriaTools/`
         );
+        return { result: res, inspect };
       } else {
         pushToast("error", "Create tools failed", res.error ?? "Unknown error");
+        return { result: res, inspect: null };
       }
-      return res;
     } catch (err) {
       pushToast("error", "Create tools failed", String(err));
       return null;
@@ -630,6 +712,8 @@ export function App() {
 
   const ruleCount = useMemo(() => rules.filter((r) => !r.is_init).length, [rules]);
 
+  const anyCliBusy = useMemo(() => Object.values(cliBusy).some(Boolean), [cliBusy]);
+
   return (
     <>
       <CyberspaceBg />
@@ -639,7 +723,7 @@ export function App() {
           fingerprint={appState?.master_fingerprint ?? "............"}
           ruleCount={ruleCount}
           repoCount={repos.length}
-          onComplete={() => setShowSplash(false)}
+          onComplete={handleSplashComplete}
         />
       )}
 
@@ -649,10 +733,10 @@ export function App() {
           masterInSync={appState?.master_in_sync_with_repo ?? true}
           installing={installing}
           queries={activeQueries}
-          onOpenQueries={() => setQueriesModalOpen(true)}
+          onOpenQueries={handleOpenQueries}
           onInstallAll={handleInstallAll}
           onCopyFingerprint={handleCopyFingerprint}
-          onReplaySplash={() => setShowSplash(true)}
+          onReplaySplash={handleReplaySplash}
         />
 
         <div className="workspace-body">
@@ -663,7 +747,7 @@ export function App() {
             ruleCount={ruleCount}
             stubCount={appState?.stub_files.length ?? 0}
             cliAttentionCount={cliAttentionCount}
-            cliBusy={Object.values(cliBusy).some(Boolean)}
+            cliBusy={anyCliBusy}
             runningAgents={agentRuns.runningCount}
             runningReleases={runningReleases}
             gitignoreAttentionCount={gitignoreAttentionCount}
@@ -834,7 +918,7 @@ export function App() {
         {queriesModalOpen && (
           <QueriesModal
             queries={activeQueries}
-            onClose={() => setQueriesModalOpen(false)}
+            onClose={handleCloseQueries}
             onToast={pushToast}
           />
         )}
@@ -844,11 +928,10 @@ export function App() {
             repoPath={inspectedReleaseRepo}
             repoName={
               releaseRuns.jobsByRepo[inspectedReleaseRepo]?.repo_name ??
-              inspectedReleaseRepo.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ??
-              inspectedReleaseRepo
+              repoName(inspectedReleaseRepo)
             }
             runs={releaseRuns}
-            onClose={() => setInspectedReleaseRepo(null)}
+            onClose={handleCloseReleaseModal}
             onToast={pushToast}
           />
         )}

@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::brain_core::{read_utf8, write_utf8_no_bom};
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -74,14 +76,21 @@ pub fn detect_brain_repo() -> Option<PathBuf> {
 
 pub fn load_or_init_config() -> Result<AppConfig, String> {
     let path = config_file_path()?;
+    let mut was_corrupt = false;
     let mut cfg = if path.is_file() {
-        let raw = fs::read_to_string(&path)
+        let raw = read_utf8(&path)
             .map_err(|e| format!("Failed to read config {}: {e}", path.display()))?;
         match serde_json::from_str::<AppConfig>(raw.trim_start_matches('\u{FEFF}')) {
             Ok(c) => c,
             Err(_) => {
-                // Keep the unreadable file for the user instead of silently overwriting it.
-                let _ = fs::copy(&path, path.with_extension("json.bad"));
+                // Keep the unreadable file once for the user instead of repeatedly overwriting .bad.
+                let bad_path = path.with_extension("json.bad");
+                let already_backed_up = bad_path.is_file()
+                    && read_utf8(&bad_path).ok().as_deref() == Some(raw.as_str());
+                if !already_backed_up {
+                    let _ = fs::copy(&path, &bad_path);
+                }
+                was_corrupt = true;
                 AppConfig::default()
             }
         }
@@ -98,7 +107,7 @@ pub fn load_or_init_config() -> Result<AppConfig, String> {
         .unwrap_or("")
         .is_empty();
 
-    let mut changed = !path.is_file();
+    let mut changed = !path.is_file() || was_corrupt;
     if needs_repo_detect {
         if let Some(detected) = detect_brain_repo() {
             let detected_str = detected.to_string_lossy().to_string();
@@ -123,25 +132,9 @@ pub fn load_or_init_config() -> Result<AppConfig, String> {
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     let path = config_file_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create config directory: {e}"))?;
-    }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), nanos));
-    fs::write(&tmp, json).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed to write config {}: {e}", tmp.display())
-    })?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed to write config {}: {e}", path.display())
-    })
+    write_utf8_no_bom(&path, &json)
 }
 
 #[cfg(test)]

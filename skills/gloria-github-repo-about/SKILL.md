@@ -11,6 +11,9 @@ Draft and apply the GitHub repository description and topics directly from the c
 
 Execute in strict order. Do not touch the remote repository until the user says `apply`.
 
+### 0. Brain Check
+Check if `.brain/` (with rule files) and `AGENTS.md` exist in the repo root. If either is missing, pause and ask: `There's no .brain/ folder or AGENTS.md in this project — want me to initialize Brain here first ("yes"), or continue without it ("skip")?` On `yes`, run `/gloria-init-brain` (`AGENTS.md` + `brain sync --accept-repo`) first; on `skip`, continue using `%USERPROFILE%\.brain\commit-and-push.md` as read-only fallback.
+
 ### 1. Inspect Current Repo
 1. Read current remote metadata from the current workspace:
    `gh repo view --json description,repositoryTopics`

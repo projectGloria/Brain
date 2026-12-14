@@ -38,11 +38,12 @@ Personal AI coding-agent rule compiler, multi-tool skill sync, and release/dev-t
 
 `npm run tauri:dev` (or the `GloriaSetup` installer from GitHub Releases) opens the Brain desktop UI over the same Rust core:
 
-- **Dashboard** — Scans repositories for `UP TO DATE`, `BRAIN DRIFT`, `REPO DRIFT`, `NO MARKER`, and `OVER BUDGET` states, with one-click `brain sync`.
-- **Rules & Skills** — Edit `brain/*.md` and `skills/*/SKILL.md` with live fingerprint previews, then **Compile & Deploy**.
-- **DNA** — Inspects repository stacks and previews/generates tailored `gloriaTools/*.bat` scripts.
+- **Dashboard** — Scans repositories for `UP TO DATE`, `BRAIN DRIFT`, `REPO DRIFT`, `NO MARKER`, `NO AGENTS.MD`, `OVER BUDGET`, and `ERROR` states, with one-click `brain sync`.
+- **Rules** — Edit `brain/*.md` with frontmatter trait controls, live SHA-256 fingerprint previews, and **Compile & Deploy**.
+- **Skills** — Edit `skills/*/SKILL.md` across Claude Code, Codex, and Antigravity targets with sync-status inspection.
+- **DNA** — Inspects repository stacks and previews/generates tailored `gloriaTools/*.bat` scripts while preserving user-modified tools.
 - **Evolve** — Native GitHub release runner with pre-flight checks, live workflow logs, and zero-AI CI failure diagnosis/auto-fixers.
-- **Agent Runs & CLIs** — Launch and monitor Claude Code, Codex, and Antigravity CLI sessions, check auth/versions/winget updates, and edit `settings.json` / `config.toml` / `mcp_config.json` safely.
+- **Agent Runs & CLIs** — Launch and monitor Claude Code, Codex, and Antigravity CLI sessions, check auth/versions/updates, and edit `settings.json`, `config.json`, `config.toml`, `mcp_config.json`, `CLAUDE.md`, and `AGENTS.md` safely.
 - **.gitignore** — Manage the shared `templates/gitignore` draft across tracked repositories.
 - **Settings** — Configure the Brain repo path, scan roots, and custom repository paths.
 
@@ -72,7 +73,7 @@ flowchart LR
 
 ## Installation
 
-Clone the repository and run `.\install-brain.bat` (or install `Brain-*-Setup.exe` from GitHub Releases):
+Clone the repository and run `.\install-brain.bat` (or install `Brain_<version>_x64-setup.exe` from GitHub Releases). On a fresh clone without a prebuilt `Brain.exe`, `.\install-brain.bat` requires Node.js (for `npm ci && npm run build`) and Rust (`cargo`) to compile `Brain.exe` on first run:
 
 ```powershell
 .\install-brain.bat
@@ -90,23 +91,35 @@ In a single run, `brain install`:
 
 ### Headless CLI (`brain` / `.\install-brain.bat`)
 
+All subcommands accept `--json` for machine-readable output.
+
 | Command | Behavior |
 |---|---|
 | `brain install` | Mirrors `~/.brain/`, renders `gloria-init-brain`, and installs all skills for all 3 tools |
-| `brain check [dir]` | Verifies `AGENTS.md` sync marker against the master SHA-256 fingerprint, 120-line cap, and repo manifest drift |
-| `brain check --all [root]` | Scans all repositories under `root` and prints a status table (supports `--json`) |
-| `brain sync [dir] [--accept-repo]` | Mirrors `~/.brain/*.md`, compiles `AGENTS.md` + `CLAUDE.md`, and updates `.git/info/exclude` |
-| `brain release [dir] [<x.y.z\|patch>] [--watch]` | Previews or runs the full GitHub release pipeline (`--retry`, `--all --patch --plan`) |
+| `brain check [dir]` | Verifies `AGENTS.md` sync marker against the master SHA-256 fingerprint, 120-line cap, and changes to manifests, workflows or detected project traits |
+| `brain check --all [root]` | Scans all repositories under `root` and prints a status table |
+| `brain sync [dir\|--all [root]] [--accept-repo]` | Mirrors `~/.brain/*.md`, compiles `AGENTS.md` + `CLAUDE.md`, and updates `.git/info/exclude` |
+| `brain release [dir] [<x.y.z\|patch\|minor\|major>] [--note TEXT] [--watch]` | Previews or runs the full GitHub release pipeline (`--retry`, `--all --patch --plan`) |
 | `brain tools [dir] [--plan] [--only ...]` | Inspects repo DNA and generates `gloriaTools/*.bat` scripts |
 | `brain hash [dir]` | Prints the `<!-- brain-sync: <hash> repo: <hash> -->` marker for the target directory |
+| `brain remove-legacy` | Removes legacy `agent-context-generator` skill folders |
+| `brain help` / `brain --version` | Prints CLI help or installed Brain version |
+
+### Release checks
+
+Run `brain release .` to preview the next version and blockers. Evolve requires a verified `main` branch, an `origin` remote and GitHub write access through `gh`. Commit or stash edits to release manifests, lockfiles and the release workflow before starting. Unrelated local files stay out of the release commit.
+
+A CLI release without `--watch` returns after dispatch. Evolve, `--watch` and batch releases verify the published tag, release URL and assets after CI succeeds. If verification fails, check GitHub before retrying.
+
+After building the debug binary, run `pwsh -NoProfile -File .\scripts\test-evolve.ps1` to exercise release scenarios with simulated Git and GitHub commands. The script uses a temporary directory and the Windows .NET Framework C# compiler.
 
 ### Agent Skill (`/gloria-init-brain`)
 
 | Prompt | Behavior |
 |---|---|
-| `/gloria-init-brain` | Detects mode (Bootstrap, Initial, or Refresh), previews `AGENTS.md`, and waits for `apply` before writing |
+| `/gloria-init-brain` | Checks `AGENTS.md` status, inspects repo manifests/history, drafts updates, previews the diff, and waits for `apply` before writing |
 | `/gloria-init-brain check` | Read-only check reporting whether `AGENTS.md` matches the master brain fingerprint and repo state |
-| `/gloria-init-brain learn <rule>` | Stages a new repo guardrail in `AGENTS.md` or global rule in `~/.brain/*.md`, previews the diff, and waits for `apply` |
+| `/gloria-init-brain learn <rule>` | Stages a new repo guardrail in `AGENTS.md` or global rule in `~/.brain/*.md` + `brain/*.md`, previews the diff, and waits for `apply` |
 
 ## Configuration
 
@@ -143,7 +156,9 @@ Syncing `<project>/.brain/` mirrors `~/.brain/` and removes files no longer pres
 - `src/` — React + TypeScript UI (`views/`, `components/`, `hooks/`, `styles/theme.css`, `api.ts`, `types.ts`).
 - `brain/` — Canonical master rules (`workflow.md`, `commit-and-push.md`, `ui-preferences.md`, `building-the-project.md`, `github-actions.md`) and `init.md`.
 - `skills/` — Flat skill folders (`gloria-create-tools`, `gloria-github-release`, `gloria-github-repo-about`, `gloria-github-repo-readme`).
-- `gloriaTools/` — Windows-first dev scripts (`check.bat`, `dev.bat`, `pack.bat`, `stop.bat`, `status.bat`, `menu.bat`, etc.).
+- `gloriaTools/` — Windows-first dev scripts (`check.bat`, `dev.bat`, `pack.bat`, `run.bat`, `stop.bat`, `status.bat`, `menu.bat`, etc.).
+- `scripts/` — Local packaging (`package.ps1`) and custom font build scripts (`build-gloria-*.py`).
+- `gloria.toml` — GloriaSetup installer manifest (`id`, `name`, `version`, `main_exe`, `icon`, `needs_webview2`, `data_folders`).
 - `templates/gitignore` — Shared `.gitignore` draft managed from the desktop app.
 - `install-brain.bat` — Thin launcher that locates or builds `Brain.exe` and forwards CLI arguments.
 

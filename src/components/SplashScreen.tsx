@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowRight, Cpu, ShieldCheck, Zap } from "lucide-react";
 import { GloriaInteractive } from "./GloriaInteractive";
 import { useAppVersion } from "../hooks/useAppVersion";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 interface SplashScreenProps {
   fingerprint: string;
@@ -28,15 +29,20 @@ export function SplashScreen({
   const [exiting, setExiting] = useState(false);
   const completedRef = useRef(false);
   const exitTimerRef = useRef<number | null>(null);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
+  const overlayRef = useRef<HTMLDivElement>(null);
 
   const triggerExit = useCallback(() => {
     if (completedRef.current) return;
     completedRef.current = true;
     setExiting(true);
     exitTimerRef.current = window.setTimeout(() => {
-      onComplete();
+      onCompleteRef.current();
     }, 380);
-  }, [onComplete]);
+  }, []);
+
+  useModalFocusTrap(overlayRef, triggerExit);
 
   useEffect(() => {
     return () => {
@@ -62,13 +68,18 @@ export function SplashScreen({
     const duration = 2050;
     let rafId = 0;
     let autoTimer = 0;
+    let lastPct = -1;
 
     const tick = (now: number) => {
       const elapsed = now - start;
       const ratio = Math.min(1, elapsed / duration);
       // Smooth ease-out curve
       const eased = 1 - Math.pow(1 - ratio, 2.2);
-      setProgress(Math.round(eased * 100));
+      const pct = Math.round(eased * 100);
+      if (pct !== lastPct) {
+        lastPct = pct;
+        setProgress(pct);
+      }
       if (ratio < 1) {
         rafId = window.requestAnimationFrame(tick);
       } else {
@@ -88,7 +99,7 @@ export function SplashScreen({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Enter" || e.key === " " || e.key === "Escape") {
+      if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         triggerExit();
       }
@@ -104,6 +115,8 @@ export function SplashScreen({
 
   return (
     <div
+      ref={overlayRef}
+      tabIndex={-1}
       className={`splash-overlay ${exiting ? "exiting" : ""}`}
       role="dialog"
       aria-modal="true"

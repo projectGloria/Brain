@@ -11,7 +11,6 @@ import type {
   CliLatest,
   FingerprintPreview,
   GitignoreApplyResult,
-  GitignoreRepoStatus,
   GitignoreTemplate,
   InstallResult,
   ModelCatalog,
@@ -64,10 +63,6 @@ export const api = {
     invoke<GitignoreTemplate>("read_gitignore_template_cmd"),
   saveGitignoreTemplate: (content: string) =>
     invoke<GitignoreTemplate>("save_gitignore_template_cmd", { content }),
-  gitignoreStatus: (repoPath: string) =>
-    invoke<GitignoreRepoStatus>("gitignore_status_cmd", { repoPath }),
-  applyGitignore: (repoPath: string) =>
-    invoke<GitignoreApplyResult>("apply_gitignore_cmd", { repoPath }),
   applyGitignoreMany: (repoPaths: string[]) =>
     invoke<GitignoreApplyResult[]>("apply_gitignore_many_cmd", { repoPaths }),
 
